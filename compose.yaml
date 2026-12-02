@@ -121,6 +121,8 @@ services:
       SIGNET_ENABLED: "${MEMPOOL_SIGNET_ENABLED:-false}"
       TESTNET4_ENABLED: "${MEMPOOL_TESTNET4_ENABLED:-false}"
       REGTEST_ENABLED: "${MEMPOOL_REGTEST_ENABLED:-false}"
+      ROOT_NETWORK: "${MEMPOOL_ROOT_NETWORK:-}"  # a test network is served at /, where the API is proxied
+      ACCELERATOR_BUTTON: "false"  # no links to mempool.space's paid service
     ports:
       - "${BIND:-127.0.0.1}:${EXPLORER_PORT:-8080}:8080"
     networks: [web]
