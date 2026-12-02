@@ -1,7 +1,8 @@
 #!/bin/sh
 # Onion services need IP addresses. The torrc names the target services as
-# @name@; this writes their current addresses in, starts Tor, and every 30 s
-# reloads Tor (SIGHUP) if a service came back with a new address.
+# @name@; this writes their current addresses in, installs the client keys
+# for services that require them, starts Tor, and every 30 s reloads Tor
+# (SIGHUP) if a service came back with a new address.
 set -eu
 render() {
     script=""
@@ -11,6 +12,12 @@ render() {
     done
     sed "$script" /etc/tor/torrc
 }
+for key in /etc/tor/clients/*.auth; do
+    [ -e "$key" ] || continue
+    service=$(basename "$key" .auth)
+    install -d -m 700 "/var/lib/tor/$service" "/var/lib/tor/$service/authorized_clients"  # Tor requires 700
+    cp "$key" "/var/lib/tor/$service/authorized_clients/workbench.auth"
+done
 render > /tmp/torrc
 tor -f /tmp/torrc &
 tor=$!

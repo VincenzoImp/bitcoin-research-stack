@@ -33,6 +33,9 @@ enum Command {
         /// Keep running and export new blocks as they are confirmed.
         #[arg(long)]
         follow: bool,
+        /// Also write the witness items of every input (about 200 GB more on mainnet).
+        #[arg(long, env = "WITNESS")]
+        witness: bool,
         /// Blocks fetched in parallel.
         #[arg(long, default_value_t = 8)]
         jobs: usize,
@@ -64,6 +67,7 @@ fn main() -> Result<()> {
             dir,
             confirmations,
             follow,
+            witness,
             jobs,
         } => {
             rayon::ThreadPoolBuilder::new()
@@ -75,6 +79,7 @@ fn main() -> Result<()> {
                     dir,
                     confirmations: confirmations.max(1),
                     follow,
+                    witness,
                 },
             )
         }

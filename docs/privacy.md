@@ -6,11 +6,13 @@ Your wallets ask your own node about your addresses, not someone else's server, 
 
 ## `privacy tor`
 
-The node connects only to peers on Tor, accepts no inbound connections and makes no DNS lookups, so other nodes never see your IP address.
+The node connects only to peers on Tor and [I2P](https://geti2p.net), accepts no inbound connections and makes no DNS lookups, so other nodes never see your IP address.
 
-- The first sync runs over the open network, which is much faster. When `./workbench status` says it is done, run `./workbench up` to switch. Don't broadcast transactions before.
-- Once on, Tor stays on, also while the node catches up after the machine was off.
-- `status` shows the number of onion peers, and warns if the node reaches anything but Tor.
+- The first sync runs over the open network, which is much faster. When it ends, the node switches to Tor and I2P by itself. Don't broadcast transactions before.
+- Once on, privacy stays on, also while the node catches up after the machine was off.
+- `privacy tor-always` uses Tor and I2P from the very first block. The first sync then takes much longer.
+- `status` shows the onion and I2P peers, and warns if the node reaches anything else.
+- Your internet provider can still see that this machine uses Tor and I2P, not what it does there.
 
 ## Remote access
 
@@ -23,7 +25,7 @@ Ports listen on this machine only by default. `./workbench status` prints the ad
 | `lan` | every network of this machine | only on a trusted home network: Docker's ports bypass firewalls such as UFW, and the notebook's token travels unencrypted |
 | `onion` | anyone with the `.onion` address | no router port opened; open the addresses in [Tor Browser](https://www.torproject.org), or set your wallet to use Tor |
 
-With `onion`, keep the addresses private: anyone who has one can reach the service, and the notebook and Grafana are then protected only by their token and password. The keys of the addresses are in `./workbench backup`. RPC and the databases are never published, whatever you choose.
+With `onion`, the notebook and Grafana also require a client key, which `status` prints: Tor Browser asks for it the first time. The explorer and the wallet port need only their address, so keep the addresses private. The keys are in `./workbench backup`. RPC and the databases are never published, whatever you choose.
 
 ## Connecting a wallet
 

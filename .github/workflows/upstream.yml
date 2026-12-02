@@ -1,0 +1,36 @@
+# Weekly: opens an issue when Bitcoin Core, Debian's tor or i2pd has a release
+# newer than the one this repository uses. Dependabot follows the other images.
+name: Upstream releases
+on:
+  schedule:
+    - cron: "0 6 * * 1"
+  workflow_dispatch:
+permissions:
+  contents: read
+  issues: write
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          report() {  # report NAME USED LATEST: only if LATEST is a higher version
+            if [ -n "$3" ] && [ "$2" != "$3" ] && [ "$(printf '%s\n%s\n' "$2" "$3" | sort -V | tail -1)" = "$3" ]; then
+              title="Upstream: $1 $3 is out (using $2)"
+              if ! gh issue list --state open --search "in:title \"$title\"" --json title -q '.[].title' | grep -qxF "$title"; then
+                gh issue create --title "$title" --label release \
+                  --body "Update it, bump the image tag in compose.yaml, and check the release notes."
+              fi
+            fi
+          }
+          report "Bitcoin Core" \
+            "$(sed -n 's/^ARG VERSION=//p' images/bitcoin.Dockerfile)" \
+            "$(gh api repos/bitcoin/bitcoin/releases/latest -q .tag_name | sed 's/^v//')"
+          report "tor (Debian)" \
+            "$(grep -o 'tor=[^ ]*' images/tor.Dockerfile | cut -d= -f2)" \
+            "$(docker run --rm debian:trixie-slim sh -c 'apt-get update -qq >/dev/null && apt-cache policy tor' | sed -n 's/ *Candidate: //p')"
+          report "i2pd" \
+            "$(grep -o 'i2pd:release-[0-9.]*' compose.yaml | cut -d- -f2 | cut -d. -f1-3)" \
+            "$(gh api repos/PurpleI2P/i2pd/releases/latest -q .tag_name)"

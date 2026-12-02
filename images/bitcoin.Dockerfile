@@ -1,5 +1,5 @@
-# Bitcoin Core from the official release, accepted only when enough of the
-# builders listed in bitcoin-core/guix.sigs signed its checksums.
+# Bitcoin Core's official release binaries, used only when enough of the
+# builders listed in bitcoin-core/guix.sigs signed their checksums.
 FROM debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0 AS verify
 ARG VERSION=32.1
 ARG GUIX_SIGS=3edb056457ae6ae698caa2e85c8c3ad636372471
@@ -27,7 +27,8 @@ RUN set -eu; \
 
 FROM debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0
 COPY --from=verify /out/ /usr/local/bin/
+COPY node-start /usr/local/bin/node-start
 RUN useradd --system --uid 1000 --home-dir /data bitcoin && install -d -o bitcoin -g bitcoin /data
 USER bitcoin
 VOLUME /data
-ENTRYPOINT ["bitcoind", "-datadir=/data"]
+ENTRYPOINT ["node-start"]

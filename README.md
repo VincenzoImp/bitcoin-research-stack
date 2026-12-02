@@ -35,7 +35,7 @@ You need Linux with [Docker](https://docs.docker.com/engine/install/), Python 3.
 |---|---|---|
 | `network` | `mainnet` · `signet` · `testnet4` · `regtest` | `mainnet` |
 | `use` | `personal`: node, explorer, wallet server · `research`: + data, mempool events, notebook · `full`: + monitoring | `personal` |
-| `privacy` | `standard` · `tor`: talk to other nodes only over Tor | `standard` |
+| `privacy` | `standard` · `tor`: talk to other nodes only over Tor and I2P, after a fast first sync · `tor-always` | `standard` |
 | `access` | `local` · `lan` · `onion` · a single address, such as your Tailscale one | `local` |
 | `storage` | `docker` · a folder, such as `/mnt/bitcoin` | `docker` |
 

@@ -24,7 +24,11 @@ jobs:
       - run: cargo test --locked
 
   stack:
-    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-latest, ubuntu-24.04-arm]  # amd64 and arm64, like the published images
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -33,3 +37,12 @@ jobs:
           python-version: "3.15"
       - run: pip install -r images/requirements.txt
       - run: tests/smoke.sh
+
+  upgrade:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0  # the release tags
+      - run: tests/upgrade.sh

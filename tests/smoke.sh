@@ -45,6 +45,10 @@ services:
     ports: !override ["127.0.0.1::8888"]
   grafana:
     ports: !override ["127.0.0.1::3000"]
+  tor:
+    pull_policy: build
+  onion:
+    pull_policy: build
 YAML
 mkdir storage
 ./workbench init --network regtest --use full --privacy standard --access local --storage "$work/storage"
@@ -110,6 +114,18 @@ fees = duckdb.sql("SELECT count(*), min(fee) FROM 'storage/data/chain/transactio
 assert fees[0][0] == 20 and fees[0][1] > 0, fees
 PY
 
+# UTXO snapshot at the tip, against Bitcoin Core's own count.
+./workbench snapshot "$tip"
+python3 - "$tip" "$(cli gettxoutsetinfo)" <<'PY'
+import json, sys
+import duckdb
+
+tip, node = int(sys.argv[1]), json.loads(sys.argv[2])
+count, amount = duckdb.sql(f"SELECT count(*), sum(value) FROM 'storage/data/utxo/{tip}.parquet'").fetchall()[0]
+assert (count, amount) == (node["txouts"], round(node["total_amount"] * 1e8)), (count, amount, node)
+print(f"UTXO snapshot matches Bitcoin Core: {count} outputs.")
+PY
+
 # Reorganization: replace the last 2 blocks with a longer chain. (The 20
 # transactions spent coinbase outputs that are immature again: Core drops them.)
 cli invalidateblock "$(cli getblockhash $((tip - 1)))"
@@ -139,7 +155,7 @@ assert "gap" not in events, events
 print(f"Parquet: {tip + 1} blocks after a reorganization, {node_txs} transactions as on the node. Mempool events: {events}")
 PY
 
-for notebook in blockchain mempool; do
+for notebook in blockchain mempool clustering; do
     docker compose exec -T notebook jupyter nbconvert --to notebook --execute \
         --output "/tmp/$notebook.ipynb" "work/examples/$notebook.ipynb" >/dev/null
 done
@@ -148,6 +164,7 @@ scraped() { docker compose exec -T prometheus wget -qO- 'http://localhost:9090/a
 wait_for 120 "Prometheus scrapes the node" scraped
 
 if docker compose logs bitcoin | grep "not allowed to call method"; then exit 1; fi
+if docker compose logs grafana | grep -i "installing plugin"; then echo "Grafana downloaded plugins"; exit 1; fi
 ./workbench status
 ./workbench backup
 tar -tzf backups/*.tar.gz | grep -q notebooks.tar
@@ -160,16 +177,19 @@ if ./workbench set storage docker; then echo "storage changed while in use"; exi
 ./workbench set use research
 ./workbench up
 if docker compose ps --services --status running | grep -q grafana; then echo "grafana still running"; exit 1; fi
-# Privacy and access over Tor: the node keeps only onion networks, and the
+# Privacy and access over Tor: the node keeps only Tor and I2P, and the
 # explorer and the wallet port answer at their onion addresses.
 ./workbench set privacy tor
 ./workbench set access onion
 ./workbench up
-wait_for 120 "the node after the switch to Tor" cli getblockcount
-cli getnetworkinfo | python3 -c '
+# The node switches to Tor and I2P by itself once it sees the first sync is over.
+private() {
+    cli getnetworkinfo | python3 -c '
 import json, sys
 reachable = {n["name"] for n in json.load(sys.stdin)["networks"] if n["reachable"]}
-assert reachable == {"onion"}, reachable'
+sys.exit(reachable != {"onion", "i2p"})'
+}
+wait_for 300 "the node on Tor and I2P only" private
 onion() { ./workbench status | awk -v name="$1" '$1 == "Onion" && $2 == name ":" {print $3}'; }
 has_onion() { test -n "$(onion explorer)"; }
 wait_for 120 "onion addresses" has_onion
@@ -188,5 +208,28 @@ wallet_over_tor() {
 # Publishing a new onion service on the Tor network can take minutes.
 wait_for 600 "explorer over Tor" explorer_over_tor
 wait_for 300 "wallet port over Tor" wallet_over_tor
-./workbench status | grep "Privacy: Tor"
+./workbench status | grep "Privacy: Tor and I2P"
+# The notebook's onion service requires the client key that status prints.
+key=$(./workbench status | awk '$2 == "notebook:" {print $NF}' | tr -d ')')
+public=$(docker compose exec -T onion cat /var/lib/tor/notebook/authorized_clients/workbench.auth)
+python3 - "$key" "$public" <<'PY'
+import base64, importlib.machinery, importlib.util, sys
+loader = importlib.machinery.SourceFileLoader("workbench", "workbench")
+spec = importlib.util.spec_from_loader("workbench", loader)
+workbench = importlib.util.module_from_spec(spec)
+loader.exec_module(workbench)
+key, public = sys.argv[1], sys.argv[2].strip()
+expected = base64.b32encode(workbench.x25519_public(base64.b32decode(key + "=" * (-len(key) % 8)))).decode().rstrip("=")
+assert public == f"descriptor:x25519:{expected}", (public, expected)
+PY
+# Backup and restore: configuration, keys and onion addresses come back.
+./workbench backup >/dev/null
+archive=$(ls -t backups/*.tar.gz | head -1)
+./workbench down >/dev/null 2>&1
+rm -rf .env local
+./workbench restore "$archive"
+restored() { test "$(onion explorer)" = "$explorer_onion"; }
+wait_for 180 "the same onion address after restore" restored
+test "$(./workbench status | awk '$2 == "notebook:" {print $NF}' | tr -d ')')" = "$key"
+./workbench status --json | python3 -c 'import json, sys; d = json.load(sys.stdin); assert d["node"]["state"] == "synced", d'
 echo "All checks passed."

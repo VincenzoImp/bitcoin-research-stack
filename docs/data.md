@@ -26,6 +26,10 @@ WHERE o.height <= H AND o.script_type <> 'op_return'
 GROUP BY 1;
 ```
 
+To also export the witness items of every input, as a `witnesses` table, add `DATA_WITNESS=true` to `.env` and run `./workbench up`. It costs about 200 GB on mainnet and applies to blocks exported from then on; for the whole chain, delete `data/chain` and the export starts over.
+
+`./workbench snapshot [HEIGHT]` writes the UTXO set at a height to `data/utxo/HEIGHT.parquet`, with the same columns as `outputs`. Like Bitcoin Core, it leaves out the genesis output and unspendable scripts, so its count and total match `gettxoutsetinfo`.
+
 How the export works:
 
 - It reads raw blocks and the outputs they spend from Bitcoin Core's REST interface, in parallel. The first export of mainnet takes hours; see [resources](resources.md).
@@ -47,13 +51,13 @@ Unlike the chain, these events cannot be rebuilt later: back them up if they mat
 
 ## Notebooks
 
-The `notebook` module runs JupyterLab with DuckDB. The examples, copied to `work/examples`, cover fees, output types, the UTXO set, mempool arrivals and confirmation times.
+The `notebook` module runs JupyterLab with DuckDB. The examples, copied to `work/examples`, cover fees, output types, the UTXO set, mempool arrivals, confirmation times and address clustering.
 
 ## The exporter on its own
 
 The exporter is a standalone tool, `bitcoin-parquet`, that works with any Bitcoin Core 30 or later with `rest=1`:
 
 ```sh
-docker run --rm --user "$(id -u):$(id -g)" -v "$PWD/chain:/data" vincenzoimp/bitcoin-workbench:parquet-0.1.1 \
+docker run --rm --user "$(id -u):$(id -g)" -v "$PWD/chain:/data" vincenzoimp/bitcoin-workbench:parquet-0.2.0 \
   --node http://<node>:8332 sync --dir /data
 ```
