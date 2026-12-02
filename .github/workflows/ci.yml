@@ -2,10 +2,15 @@ name: CI
 on:
   push:
     branches: [main]
+    paths-ignore: ["**.md", "docs/**"]
   pull_request:
+    paths-ignore: ["**.md", "docs/**"]
   workflow_dispatch:
 permissions:
   contents: read
+concurrency:  # a new push cancels the run it replaces
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
 jobs:
   exporter:
     runs-on: ubuntu-latest
