@@ -69,7 +69,8 @@ tip=$(cli getblockcount)
 explorer="http://$(docker compose port mempool-web 8080)"
 explorer_at() { test "$(curl -fsS "$explorer/api/blocks/tip/height")" = "$1"; }
 wait_for 300 "explorer at the tip" explorer_at "$tip"
-curl -fsS "$explorer/api/address/$address" | grep -q "\"$address\""
+address_found() { curl -fsS "$explorer/api/address/$address" | grep -q "\"$address\""; }
+wait_for 300 "address lookup (Fulcrum indexed)" address_found
 
 electrum() {  # electrum PORT TLS
     docker compose exec -T mempool-api node -e '
