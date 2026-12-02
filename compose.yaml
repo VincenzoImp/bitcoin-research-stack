@@ -20,7 +20,7 @@ services:
   bitcoin:
     <<: [*service, *read-only]
     build: {context: images, dockerfile: bitcoin.Dockerfile}
-    image: docker.io/vincenzoimp/workbench-bitcoin:32.1
+    image: docker.io/vincenzoimp/bitcoin-workbench:bitcoin-32.1
     command: [-conf=/config/bitcoin.conf, "-dbcache=${BITCOIN_DBCACHE_MB:-450}"]
     labels: {conf-hash: "${BITCOIN_CONF_HASH:-}"}  # changes with bitcoin.conf: restarts the node
     volumes:
@@ -134,7 +134,7 @@ services:
     <<: [*service, *read-only]
     profiles: [data]
     build: {context: exporter}
-    image: docker.io/vincenzoimp/bitcoin-parquet:0.1.0
+    image: docker.io/vincenzoimp/bitcoin-workbench:parquet-0.1.0
     command: [sync, --follow]
     user: "${HOST_UID:-1000}:${HOST_GID:-1000}"
     environment:
@@ -151,7 +151,7 @@ services:
     <<: [*service, *read-only]
     profiles: [mempool-events]
     build: {context: exporter}
-    image: docker.io/vincenzoimp/bitcoin-parquet:0.1.0
+    image: docker.io/vincenzoimp/bitcoin-workbench:parquet-0.1.0
     command: [mempool]
     user: "${HOST_UID:-1000}:${HOST_GID:-1000}"
     environment:
@@ -172,7 +172,7 @@ services:
     <<: *service
     profiles: [notebook]
     build: {context: ., dockerfile: images/notebook.Dockerfile}
-    image: docker.io/vincenzoimp/workbench-notebook:0.1.0
+    image: docker.io/vincenzoimp/bitcoin-workbench:notebook-0.1.0
     environment:
       JUPYTER_TOKEN: "${JUPYTER_TOKEN:-}"
     volumes:
@@ -187,7 +187,7 @@ services:
     <<: [*service, *read-only]
     profiles: [tor]
     build: {context: images, dockerfile: tor.Dockerfile}
-    image: docker.io/vincenzoimp/workbench-tor:0.4.9.15
+    image: docker.io/vincenzoimp/bitcoin-workbench:tor-0.4.9.15
     labels: {conf-hash: "${TOR_CONF_HASH:-}"}
     network_mode: service:bitcoin  # the node reaches it at 127.0.0.1:9050, with no DNS
     volumes:
@@ -201,7 +201,7 @@ services:
     <<: [*service, *read-only]
     profiles: [onion]
     build: {context: images, dockerfile: tor.Dockerfile}
-    image: docker.io/vincenzoimp/workbench-tor:0.4.9.15
+    image: docker.io/vincenzoimp/bitcoin-workbench:tor-0.4.9.15
     labels: {conf-hash: "${ONION_CONF_HASH:-}"}
     volumes:
       - onion:/var/lib/tor  # the onion addresses' keys

@@ -1,12 +1,16 @@
-# Publishes the images compose.yaml uses on Docker Hub, mirrored on GitHub
-# Container Registry, for amd64 and arm64, when a release is published. A tag
-# that exists is never overwritten: to publish a change, bump it in compose.yaml.
+# Publishes this project's images when a release is published: one repository,
+# vincenzoimp/bitcoin-workbench on Docker Hub, mirrored on GHCR, with one tag per
+# component and version (bitcoin-32.1, parquet-0.1.0, …), for amd64 and arm64.
+# A tag that exists is never overwritten: to publish a change, bump it in compose.yaml.
 name: Images
 on:
   release:
     types: [published]
 permissions:
   contents: read
+env:
+  IMAGE: docker.io/vincenzoimp/bitcoin-workbench
+  MIRROR: ghcr.io/vincenzoimp/bitcoin-workbench
 jobs:
   publish:
     runs-on: ubuntu-latest
@@ -16,12 +20,13 @@ jobs:
       id-token: write
       attestations: write
     strategy:
+      fail-fast: false
       matrix:
         include:
-          - {image: workbench-bitcoin, mirror: bitcoin, context: images, file: images/bitcoin.Dockerfile}
-          - {image: bitcoin-parquet, mirror: bitcoin-parquet, context: exporter, file: exporter/Dockerfile}
-          - {image: workbench-notebook, mirror: notebook, context: ., file: images/notebook.Dockerfile}
-          - {image: workbench-tor, mirror: tor, context: images, file: images/tor.Dockerfile}
+          - {component: bitcoin, context: images, file: images/bitcoin.Dockerfile}
+          - {component: parquet, context: exporter, file: exporter/Dockerfile}
+          - {component: notebook, context: ., file: images/notebook.Dockerfile}
+          - {component: tor, context: images, file: images/tor.Dockerfile}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
@@ -35,31 +40,39 @@ jobs:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-      - name: Find the image in compose.yaml
-        id: image
+      - name: Find the tag in compose.yaml
+        id: tag
         run: |
-          ref=$(grep -oE "image: docker.io/[a-z0-9-]+/${{ matrix.image }}:[^@\" ]+" compose.yaml | head -1 | cut -d' ' -f2)
-          test -n "$ref"
-          tag=${ref##*:}
-          mirror="ghcr.io/${GITHUB_REPOSITORY,,}/${{ matrix.mirror }}"
-          echo "ref=$ref" >> "$GITHUB_OUTPUT"
-          echo "tags=$ref,$mirror:$tag" >> "$GITHUB_OUTPUT"
-          echo "mirror=$mirror" >> "$GITHUB_OUTPUT"
-          if docker buildx imagetools inspect "$ref" >/dev/null 2>&1; then
+          tag=$(grep -oE "image: $IMAGE:${{ matrix.component }}-[^@\" ]+" compose.yaml | head -1 | cut -d: -f3)
+          test -n "$tag"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          if docker buildx imagetools inspect "$IMAGE:$tag" >/dev/null 2>&1; then
             echo "exists=true" >> "$GITHUB_OUTPUT"
           fi
       - id: push
-        if: steps.image.outputs.exists != 'true'
+        if: steps.tag.outputs.exists != 'true'
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: ${{ matrix.context }}
           file: ${{ matrix.file }}
           platforms: linux/amd64,linux/arm64
           push: true
-          tags: ${{ steps.image.outputs.tags }}
-      - if: steps.image.outputs.exists != 'true'
+          tags: ${{ env.IMAGE }}:${{ steps.tag.outputs.tag }},${{ env.MIRROR }}:${{ steps.tag.outputs.tag }}
+      - if: steps.tag.outputs.exists != 'true'
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
-          subject-name: ${{ steps.image.outputs.mirror }}
+          subject-name: ${{ env.MIRROR }}
           subject-digest: ${{ steps.push.outputs.digest }}
           push-to-registry: true
+
+  description:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: peter-evans/dockerhub-description@1b9a80c056b620d92cedb9d9b5a223409c68ddfa # v5.0.0
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+          repository: vincenzoimp/bitcoin-workbench
+          short-description: Your own Bitcoin node as a research lab. Images for github.com/VincenzoImp/bitcoin-workbench
+          readme-filepath: docker/README.md
