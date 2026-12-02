@@ -1,0 +1,25 @@
+#!/bin/sh
+# Onion services need IP addresses. The torrc names the target services as
+# @name@; this writes their current addresses in, starts Tor, and every 30 s
+# reloads Tor (SIGHUP) if a service came back with a new address.
+set -eu
+render() {
+    script=""
+    for name in $(grep -o '@[a-z-]*@' /etc/tor/torrc | sort -u | tr -d @); do
+        ip=$(getent hosts "$name" | cut -d' ' -f1)
+        script="$script s/@$name@/${ip:-127.0.0.1}/g;"  # not up yet: tried again in 30 s
+    done
+    sed "$script" /etc/tor/torrc
+}
+render > /tmp/torrc
+tor -f /tmp/torrc &
+tor=$!
+trap 'kill -TERM $tor; wait $tor; exit 0' TERM INT
+while kill -0 $tor 2>/dev/null; do
+    sleep 30 & wait $!
+    if ! render | cmp -s - /tmp/torrc; then
+        render > /tmp/torrc
+        kill -HUP $tor
+    fi
+done
+wait $tor

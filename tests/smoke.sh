@@ -159,4 +159,33 @@ if ./workbench set storage docker; then echo "storage changed while in use"; exi
 ./workbench set use research
 ./workbench up
 if docker compose ps --services --status running | grep -q grafana; then echo "grafana still running"; exit 1; fi
+# Privacy and access over Tor: the node keeps only onion networks, and the
+# explorer and the wallet port answer at their onion addresses.
+./workbench set privacy tor
+./workbench set access onion
+./workbench up
+wait_for 120 "the node after the switch to Tor" cli getblockcount
+cli getnetworkinfo | python3 -c '
+import json, sys
+reachable = {n["name"] for n in json.load(sys.stdin)["networks"] if n["reachable"]}
+assert reachable == {"onion"}, reachable'
+onion() { ./workbench status | awk -v name="$1" '$1 == "Onion" && $2 == name ":" {print $3}'; }
+has_onion() { test -n "$(onion explorer)"; }
+wait_for 120 "onion addresses" has_onion
+explorer_onion=$(onion explorer) wallet_onion=$(onion wallet)
+curl_image=curlimages/curl:8.17.0@sha256:935d9100e9ba842cdb060de42472c7ca90cfe9a7c96e4dacb55e79e560b3ff40
+over_tor() {  # curl through the onion service's own Tor, from inside its network namespace
+    docker run --rm -i --network "container:${COMPOSE_PROJECT_NAME}-onion-1" "$curl_image" \
+        -sS --max-time 60 --socks5-hostname 127.0.0.1:9050 "$@"
+}
+explorer_over_tor() { over_tor -f -o /dev/null "http://$explorer_onion/"; }
+wallet_over_tor() {
+    # curl's telnet keeps the connection open until --max-time: its exit status doesn't count.
+    { printf '%s\n' '{"id":1,"method":"server.version","params":["test","1.4"]}' \
+        | over_tor --max-time 20 "telnet://$wallet_onion:50001" || true; } | grep -q Fulcrum
+}
+# Publishing a new onion service on the Tor network can take minutes.
+wait_for 600 "explorer over Tor" explorer_over_tor
+wait_for 300 "wallet port over Tor" wallet_over_tor
+./workbench status | grep "Privacy: Tor"
 echo "All checks passed."
