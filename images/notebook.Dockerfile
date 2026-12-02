@@ -2,9 +2,9 @@ FROM quay.io/jupyter/minimal-notebook:lab-4.6.6@sha256:a03102ca3d8ebd96984821404
 COPY images/requirements.txt /tmp/requirements.txt
 RUN pip install --no-cache-dir -r /tmp/requirements.txt \
     && jupyter labextension disable "@jupyterlab/apputils-extension:announcements"  # no news fetched
-# The examples are copied to work/examples on first start, where edits are kept.
+# New examples are copied to work/examples at start; existing files, and your edits, are kept.
 COPY notebooks /opt/examples
 USER root
-RUN printf '%s\n' '[ -e "$HOME/work/examples" ] || cp -r /opt/examples "$HOME/work/examples"' \
+RUN printf '%s\n' 'mkdir -p "$HOME/work/examples" && cp -rn /opt/examples/. "$HOME/work/examples/"' \
     > /usr/local/bin/before-notebook.d/50-examples.sh
 USER ${NB_UID}

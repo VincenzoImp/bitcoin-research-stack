@@ -18,4 +18,4 @@ Measured on signet (333,000 blocks, 26 GB) with every module running, on 8 cores
 | 4 cores, 8 GB, 2 TB | `use personal` |
 | 4 cores or more, 16 GB, 4 TB | `use research` or `full` |
 
-`./workbench up` gives the node's cache the memory the modules leave, and warns when memory or disk run short. A hard disk works but makes the first sync take weeks.
+`./workbench up` gives the node's cache the memory the modules leave, sizes Fulcrum's cache to the machine (1, 2 or 4 GB), and warns when memory or disk run short. A hard disk works but makes the first sync take weeks.

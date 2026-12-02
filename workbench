@@ -2,6 +2,7 @@
 """Your own Bitcoin node, set up as a research lab. Run ./workbench COMMAND --help for details."""
 
 import argparse
+import base64
 import hashlib
 import hmac
 import ipaddress
@@ -14,6 +15,7 @@ import socket
 import subprocess
 import sys
 import tarfile
+import time
 from datetime import datetime
 from pathlib import Path
 
@@ -61,13 +63,14 @@ USES = {
 CHOICES = {  # name: (values, default, question)
     "network": (list(NETWORKS), "mainnet", "Network"),
     "use": (list(USES), "personal", "Use: personal (node, explorer), research (+ data, mempool events, notebook), full (+ monitoring)"),
-    "privacy": (["standard", "tor"], "standard", "Privacy: standard, or tor (peers only over Tor, after the first sync)"),
+    "privacy": (["standard", "tor", "tor-always"], "standard",
+                "Privacy: standard, tor (peers only over Tor and I2P, after a fast first sync), or tor-always"),
     "access": (None, "local", "Access: local (this machine), lan (all its networks), onion (anywhere, over Tor), or one address"),
     "storage": (None, "docker", "Storage: docker, or a folder for the chain, indexes and data"),
 }
 # Volumes and the user that owns each, for storage in a folder.
 VOLUMES = {"bitcoin": "1000:1000", "fulcrum": "0:0", "mempool-db": "999:999",
-           "notebooks": "1000:100", "prometheus": "65534:65534", "grafana": "472:0", "tor": "1001:1001", "onion": "1001:1001"}
+           "notebooks": "1000:100", "prometheus": "65534:65534", "grafana": "472:0", "tor": "1001:1001", "onion": "1001:1001", "i2p": "100:65533"}
 # Onion services for access onion: module -> (name, [(onion port, service, port)]).
 ONION_SERVICES = {
     "explorer": [("explorer", [(80, "mempool-web", 8080)]),
@@ -75,14 +78,16 @@ ONION_SERVICES = {
     "notebook": [("notebook", [(80, "notebook", 8888)])],
     "monitoring": [("grafana", [(80, "grafana", 3000)])],
 }
-PRIVACY_BEGIN, PRIVACY_END = "# privacy tor (managed by ./workbench):", "# end of privacy tor"
-PRIVACY_LINES = [
-    "proxy=127.0.0.1:9050",  # every connection through Tor, which shares the node's network
-    "dns=0",  # no DNS lookups at all
-    "onlynet=onion",  # peers only on Tor: this machine's IP never reaches them
-    "dnsseed=0",  # no DNS seed lookups; onion peers come from the saved peer list
-    "listen=0",  # no inbound connections
-]
+# Node settings for privacy tor and tor-always. Tor and I2P share the node's network.
+PRIVACY_ARGS = " ".join([
+    "-proxy=127.0.0.1:9050",  # every connection through Tor
+    "-i2psam=127.0.0.1:7656",  # and I2P peers through I2P
+    "-onlynet=onion", "-onlynet=i2p",  # this machine's IP never reaches a peer
+    "-dns=0", "-dnsseed=0",  # no DNS lookups; peers come from the saved list and Tor
+    "-listen=0",  # no inbound connections
+])
+OLD_PRIVACY_BLOCK = "# privacy tor (managed by ./workbench):"  # v0.1 wrote Tor settings in bitcoin.conf
+ONION_AUTH = {"notebook", "grafana"}  # onion services that also need a client key
 HELPER_IMAGE = "debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0"
 SECRETS = {"MEMPOOL_DB_PASSWORD": 32, "JUPYTER_TOKEN": 24, "GRAFANA_PASSWORD": 12}  # name: bytes
 MIN_CACHE_MB, MAX_CACHE_MB = 450, 12000  # a cache larger than the chainstate doesn't help
@@ -105,12 +110,17 @@ def main() -> None:
     choose.add_argument("value")
     up = commands.add_parser("up", help="start the node and modules")
     up.add_argument("modules", nargs="*", metavar="MODULE", help=", ".join(MODULES))
-    commands.add_parser("status", help="choices, sync progress, addresses and disk use")
+    show = commands.add_parser("status", help="choices, sync progress, addresses and disk use")
+    show.add_argument("--json", action="store_true", help="as JSON, for scripts")
     logs = commands.add_parser("logs", help="follow logs")
     logs.add_argument("service", nargs="?")
     commands.add_parser("down", help="stop everything; data is kept")
     commands.add_parser("backup", help="archive configuration, databases, notebooks and onion keys")
     commands.add_parser("update", help="get the latest version and restart")
+    snap = commands.add_parser("snapshot", help="write the UTXO set at a height to Parquet")
+    snap.add_argument("height", type=int, nargs="?", help="default: the last exported block")
+    restore_cmd = commands.add_parser("restore", help="set up again from a backup archive")
+    restore_cmd.add_argument("archive", type=Path)
     args = parser.parse_args()
     use_env_for_compose()
     try:
@@ -118,11 +128,13 @@ def main() -> None:
             "init": lambda: init_config({k: getattr(args, k) for k in CHOICES}),
             "set": lambda: set_choice(args.choice, args.value),
             "up": lambda: start(args.modules),
-            "status": status,
+            "status": lambda: status(args.json),
             "logs": lambda: compose("logs", "-f", "--tail", "50", *filter(None, [args.service])),
             "down": lambda: compose("down"),
             "backup": backup,
             "update": update,
+            "restore": lambda: restore(args.archive),
+            "snapshot": lambda: snapshot(args.height),
         }[args.command]()
     except (RuntimeError, subprocess.CalledProcessError) as error:
         sys.exit(f"Error: {error}")
@@ -241,6 +253,15 @@ def prepare_storage(env: dict) -> None:
     set_env("COMPOSE_FILE", ":".join(files))
 
 
+def size_fulcrum(memory_gb: float) -> None:
+    """Fulcrum's database cache, and its container limit, from the machine's memory."""
+    db_mem, limit = (1024, "3g") if memory_gb < 12 else (2048, "4g") if memory_gb < 24 else (4096, "7g")
+    path = LOCAL / "fulcrum.conf"
+    lines = [line for line in path.read_text().splitlines() if not line.startswith("db_mem")]
+    path.write_text("\n".join([*lines, f"db_mem = {db_mem}"]) + "\n")
+    set_env("FULCRUM_MEM_LIMIT", limit)
+
+
 def write_torrc(modules: list) -> None:
     """torrc: the node's proxy, on 127.0.0.1 of its network. onion-torrc: the onion services."""
     common = ["# Written by ./workbench up.", "DataDirectory /var/lib/tor", "Log notice stdout"]
@@ -258,29 +279,62 @@ def write_public(path: Path, lines: list) -> None:
     path.chmod(0o644)  # read by Tor's user in its container
 
 
-def apply_privacy(tor: bool) -> None:
-    """Add or remove the Tor settings in bitcoin.conf. The first time, they wait for the first sync."""
+def apply_privacy(env: dict) -> None:
+    """Pass the privacy settings to the node, which applies them itself after the first sync."""
+    private = env.get("PRIVACY") in ("tor", "tor-always")
+    set_env("PRIVACY_ARGS", PRIVACY_ARGS if private else "")
+    set_env("PRIVACY_AFTER_SYNC", "1" if env.get("PRIVACY") == "tor" else "0")
     path = LOCAL / "bitcoin.conf"
     text = path.read_text()
-    block = f"{PRIVACY_BEGIN}\n" + "\n".join(PRIVACY_LINES) + f"\n{PRIVACY_END}\n"
-    if PRIVACY_BEGIN in text:
-        start, end = text.index(PRIVACY_BEGIN), text.index(PRIVACY_END) + len(PRIVACY_END) + 1
-        # Once on, Tor stays on, also while the node catches up after downtime; the block is
-        # rewritten so it follows this version's settings.
-        path.write_text(text[:start] + (block if tor else "") + text[end:])
-        return
-    if not tor:
-        return
-    info, _ = rpc("getblockchaininfo")
-    if info is None:
-        print("Privacy tor starts after the node's first sync: run ./workbench up again then.")
-    elif info["initialblockdownload"]:
-        print("The first sync runs over clearnet, much faster. When ./workbench status says it is "
-              "done, run ./workbench up to switch to Tor.")
-    else:
-        # Global options, before the first [network] section.
-        text = text.replace("\n[", f"\n{block}\n[", 1) if "\n[" in text else text + block
-        path.write_text(text)
+    if OLD_PRIVACY_BLOCK in text:  # from v0.1: move to the new way without a moment on clearnet
+        start = text.index(OLD_PRIVACY_BLOCK)
+        end = text.index("# end of privacy tor") + len("# end of privacy tor") + 1
+        path.write_text(text[:start] + text[end:])
+        subprocess.run([*COMPOSE, "run", "--rm", "--no-deps", "--entrypoint", "touch", "bitcoin",
+                        "/data/.privacy-on"], cwd=ROOT, capture_output=True)
+
+
+def onion_client_keys() -> dict:
+    """A Tor client key per service in ONION_AUTH: the public half for Tor, the private half for you."""
+    folder = LOCAL / "onion-clients"
+    folder.mkdir(exist_ok=True)
+    folder.chmod(0o755)  # read by Tor's user in its container; the private keys stay in local/
+    keys = {}
+    for service in sorted(ONION_AUTH):
+        private_file = LOCAL / f"onion-{service}.key"
+        if not private_file.exists():
+            private_file.write_text(base64.b32encode(secrets.token_bytes(32)).decode().rstrip("=") + "\n")
+        private = private_file.read_text().strip()
+        public = x25519_public(base64.b32decode(private + "=" * (-len(private) % 8)))
+        write_public(folder / f"{service}.auth",
+                     [f"descriptor:x25519:{base64.b32encode(public).decode().rstrip('=')}"])
+        keys[service] = private
+    return keys
+
+
+def x25519_public(private: bytes) -> bytes:
+    """X25519 public key (RFC 7748), for Tor's onion client authorization."""
+    p = 2**255 - 19
+    k = bytearray(private)
+    k[0] &= 248
+    k[31] = (k[31] & 127) | 64
+    scalar, x1 = int.from_bytes(k, "little"), 9
+    x2, z2, x3, z3, swap = 1, 0, x1, 1, 0
+    for t in reversed(range(255)):
+        bit = (scalar >> t) & 1
+        if swap ^ bit:
+            x2, x3, z2, z3 = x3, x2, z3, z2
+        swap = bit
+        a, b = (x2 + z2) % p, (x2 - z2) % p
+        aa, bb = a * a % p, b * b % p
+        e = (aa - bb) % p
+        c, d = (x3 + z3) % p, (x3 - z3) % p
+        da, cb = d * a % p, c * b % p
+        x3, z3 = (da + cb) ** 2 % p, x1 * (da - cb) ** 2 % p
+        x2, z2 = aa * bb % p, e * (aa + 121665 * e) % p
+    if swap:
+        x2, z2 = x3, z3
+    return (x2 * pow(z2, p - 2, p) % p).to_bytes(32, "little")
 
 
 def onion_addresses(modules: list) -> dict:
@@ -428,12 +482,14 @@ def start(modules: list) -> None:
     access = env.get("ACCESS", "local")
     set_env("BIND", {"local": "127.0.0.1", "onion": "127.0.0.1", "lan": "0.0.0.0"}.get(access, access))
     prepare_storage(env)
-    tor = (["tor"] if env.get("PRIVACY") == "tor" else []) + (["onion"] if access == "onion" else [])
+    tor = (["tor"] if env.get("PRIVACY") in ("tor", "tor-always") else []) + (["onion"] if access == "onion" else [])
     write_torrc(modules if "onion" in tor else [])
-    apply_privacy(env.get("PRIVACY") == "tor")
+    onion_client_keys()
+    apply_privacy(env)
     complete_config()  # again: records the hashes of the files just written
     env = read_env()
     memory = docker_memory_gb()
+    size_fulcrum(memory)
     need_memory = NODE["memory"] + sum(MODULES[m]["memory"] for m in modules)
     if memory < need_memory:
         print(f"Warning: Docker has {memory:.0f} GB of memory; these modules need about {need_memory:g} GB.")
@@ -466,67 +522,99 @@ def start(modules: list) -> None:
     print("Follow the progress with ./workbench status.")
 
 
-def status() -> None:
+def status(as_json: bool = False) -> None:
     env = read_env()
-    modules = env.get("COMPOSE_PROFILES", "").split(",")
-    print(f"Choices: {describe(env)}")
+    data, lines = collect_status(env)
+    if as_json:
+        print(json.dumps(data, indent=2))
+        return
+    print("\n".join(lines))
+    if data["node"]["state"] == "not running":
+        return
+    print("\nDisk use:")
+    for name, size in data["disk_gb"].items():
+        print(f"  {name:<12} {size:8.1f} GB")
+    print()
+    compose("ps", "--format", "table {{.Service}}\t{{.Status}}")
+
+
+def collect_status(env: dict):
+    """The state of everything, as data for --json and as lines for people."""
+    modules = [m for m in env.get("COMPOSE_PROFILES", "").split(",") if m]
+    data = {"choices": {name: env.get(name.upper()) for name in CHOICES}, "modules": modules}
+    lines = [f"Choices: {describe(env)}"]
     if env.get("ACCESS") == "lan" and shutil.which("tailscale"):
         tailscale = capture(["tailscale", "ip", "-4"]).split()
         if tailscale:
-            print(f"Tailscale: use {tailscale[0]} instead of {host(env)} from your tailnet.")
+            lines.append(f"Tailscale: use {tailscale[0]} instead of {host(env)} from your tailnet.")
     info, error = rpc("getblockchaininfo")
     if info is None:
-        print(f"Node: starting ({error})." if error else "Node: not running. Start it with ./workbench up.")
-        return
+        data["node"] = {"state": "starting", "message": error} if error else {"state": "not running"}
+        lines.append(f"Node: starting ({error})." if error else "Node: not running. Start it with ./workbench up.")
+        return data, lines
     blocks, headers = info["blocks"], info["headers"]
-    if info["initialblockdownload"]:
-        print(f"Node: syncing, block {blocks:,} of {headers:,} ({100 * info['verificationprogress']:.1f}%).")
-    else:
-        print(f"Node: synced at block {blocks:,} ({env['NETWORK']}).")
-    if env.get("PRIVACY") == "tor":
-        if PRIVACY_BEGIN in (LOCAL / "bitcoin.conf").read_text():
-            peers = rpc("getpeerinfo")[0] or []
-            networks = rpc("getnetworkinfo")[0] or {}
-            reachable = {n["name"] for n in networks.get("networks", []) if n.get("reachable")}
-            print(f"Privacy: Tor, {sum(p.get('network') == 'onion' for p in peers)} onion peers.")
-            if reachable != {"onion"} or any(p.get("network") != "onion" for p in peers):
-                print(f"Warning: the node also reaches {', '.join(sorted(reachable - {'onion'}))}: "
-                      "check local/bitcoin.conf for proxy or onlynet settings that override Tor.")
-        elif info["initialblockdownload"]:
-            print("Privacy: Tor starts after the first sync.")
+    syncing = info["initialblockdownload"]
+    data["node"] = {"state": "syncing" if syncing else "synced", "blocks": blocks, "headers": headers,
+                    "progress": info["verificationprogress"]}
+    lines.append(f"Node: syncing, block {blocks:,} of {headers:,} ({100 * info['verificationprogress']:.1f}%)."
+                 if syncing else f"Node: synced at block {blocks:,} ({env['NETWORK']}).")
+    if env.get("PRIVACY") in ("tor", "tor-always"):
+        peers = rpc("getpeerinfo")[0] or []
+        networks = rpc("getnetworkinfo")[0] or {}
+        reachable = sorted(n["name"] for n in networks.get("networks", []) if n.get("reachable"))
+        count = {net: sum(p.get("network") == net for p in peers) for net in ("onion", "i2p")}
+        on = set(reachable) <= {"onion", "i2p"}
+        data["privacy"] = {"on": on, "reachable": reachable, "peers": count}
+        if on:
+            lines.append(f"Privacy: Tor and I2P, {count['onion']} onion and {count['i2p']} I2P peers.")
+        elif syncing and env.get("PRIVACY") == "tor":
+            lines.append("Privacy: the first sync runs over the open network; "
+                         "the node switches to Tor and I2P by itself when it ends.")
         else:
-            print("Privacy: the first sync is done. Run ./workbench up to switch to Tor.")
+            lines.append(f"Warning: the node reaches {', '.join(r for r in reachable if r not in ('onion', 'i2p'))}: "
+                         "check local/bitcoin.conf for proxy or onlynet settings that override Tor.")
     if env.get("ACCESS") == "onion":
+        data["onion"] = {}
         for name, address in onion_addresses(modules).items():
-            print(f"Onion {name}: {address}" + (" (ports 50001, 50002)" if name == "wallet" else ""))
+            key = LOCAL / f"onion-{name}.key"
+            entry = {"address": address}
+            if name in ONION_AUTH and key.exists():
+                entry["client_key"] = key.read_text().strip()
+            data["onion"][name] = entry
+            extra = (f" (client key: {entry['client_key']})" if "client_key" in entry
+                     else " (ports 50001, 50002)" if name == "wallet" else "")
+            lines.append(f"Onion {name}: {address}{extra}")
     index = (rpc("getindexinfo")[0] or {}).get("txindex", {})
     if index and not index.get("synced"):
-        print(f"Transaction index: block {index.get('best_block_height', 0):,} of {blocks:,}.")
+        lines.append(f"Transaction index: block {index.get('best_block_height', 0):,} of {blocks:,}.")
+    urls = {}
     if "explorer" in modules:
         ready, state = fulcrum_state()
-        print(f"Fulcrum: {state}")
+        data["fulcrum"] = {"ready": ready, "state": state}
+        lines.append(f"Fulcrum: {state}")
         if ready:
-            print(f"Explorer: http://{host(env)}:{env.get('EXPLORER_PORT', '8080')}")
+            urls["explorer"] = f"http://{host(env)}:{env.get('EXPLORER_PORT', '8080')}"
     if "data" in modules:
         manifest = data_path(env) / "chain" / "manifest.json"
         ranges = json.loads(manifest.read_text())["ranges"] if manifest.exists() else []
-        if ranges:
-            print(f"Parquet export: up to block {ranges[-1]['end']:,} in {data_path(env) / 'chain'}.")
-        else:
-            print("Parquet export: waiting for the node's sync." if info["initialblockdownload"]
-                  else "Parquet export: starting.")
+        data["export"] = {"exported_to": ranges[-1]["end"] if ranges else None, "path": str(data_path(env) / "chain")}
+        lines.append(f"Parquet export: up to block {ranges[-1]['end']:,} in {data_path(env) / 'chain'}." if ranges
+                     else "Parquet export: waiting for the node's sync." if syncing else "Parquet export: starting.")
     if "notebook" in modules:
-        print(f"Notebook: http://{host(env)}:{env.get('NOTEBOOK_PORT', '8888')}/lab?token={env['JUPYTER_TOKEN']}")
+        urls["notebook"] = f"http://{host(env)}:{env.get('NOTEBOOK_PORT', '8888')}/lab?token={env['JUPYTER_TOKEN']}"
     if "monitoring" in modules:
-        print(f"Grafana: http://{host(env)}:{env.get('GRAFANA_PORT', '3000')} (admin / {env['GRAFANA_PASSWORD']})")
-    print("\nDisk use:")
-    for name, size in {"data": folder_size_gb(data_path(env)), **volume_sizes_gb(env)}.items():
-        print(f"  {name:<12} {size:8.1f} GB")
+        urls["grafana"] = f"http://{host(env)}:{env.get('GRAFANA_PORT', '3000')}"
+        data["grafana_login"] = {"user": "admin", "password": env["GRAFANA_PASSWORD"]}
+    data["urls"] = urls
+    for name, url in urls.items():
+        login = f" (admin / {env['GRAFANA_PASSWORD']})" if name == "grafana" else ""
+        lines.append(f"{name.capitalize()}: {url}{login}")
+    disk = {"data": folder_size_gb(data_path(env)), **volume_sizes_gb(env)}
     free = free_disk_gb()
     if free is not None:
-        print(f"  {'free':<12} {free:8.1f} GB")
-    print()
-    compose("ps", "--format", "table {{.Service}}\t{{.Status}}")
+        disk["free"] = free
+    data["disk_gb"] = {name: round(size, 1) for name, size in disk.items()}
+    return data, lines
 
 
 def backup() -> None:
@@ -552,13 +640,101 @@ def backup() -> None:
         tar.add(LOCAL, "local")
         for name, command in parts.items():
             path = folder / name
-            path.write_bytes(subprocess.run(command, cwd=ROOT, check=True, capture_output=True).stdout)
+            done = subprocess.run(command, cwd=ROOT, capture_output=True)
+            # tar exits with 1 when a file changed while read (Tor's own state): the keys are intact.
+            if done.returncode not in ((0, 1) if "tar" in command else (0,)):
+                raise RuntimeError(f"backup of {name} failed: {done.stderr.decode().strip()}")
+            path.write_bytes(done.stdout)
             tar.add(path, name)
             path.unlink()
     print(f"Saved {archive}.")
     print(f"Not included: the chain and indexes, which can be rebuilt, and {data_path(env)}, which can be large.")
     if "mempool-events" in env.get("COMPOSE_PROFILES", ""):
         print(f"{data_path(env) / 'mempool'} cannot be rebuilt: copy it too if you need it.")
+
+
+SNAPSHOT_SQL = """
+SET memory_limit = '{memory}GB';
+SET temp_directory = '/data/utxo/.tmp';
+COPY (
+    SELECT o.*
+    FROM read_parquet('/data/chain/outputs/*.parquet') o
+    ANTI JOIN (SELECT prev_txid, prev_vout FROM read_parquet('/data/chain/inputs/*.parquet')
+               WHERE height <= {height}) s
+      ON s.prev_txid = o.txid AND s.prev_vout = o.vout
+    -- Like Bitcoin Core: no genesis output, no provably unspendable scripts.
+    WHERE o.height BETWEEN 1 AND {height} AND o.script_type <> 'op_return'
+      AND octet_length(o.script_pubkey) <= 10000
+) TO '/data/utxo/{height}.parquet' (FORMAT parquet, COMPRESSION zstd);
+SELECT count(*), sum(value) FROM '/data/utxo/{height}.parquet';
+"""
+
+
+def snapshot(height) -> None:
+    """The UTXO set at a height, from the data module's tables, with DuckDB in the notebook image."""
+    env = read_env()
+    data = data_path(env)
+    manifest = data / "chain" / "manifest.json"
+    if not manifest.exists():
+        raise RuntimeError("No exported blocks yet: the data module writes them.")
+    exported = json.loads(manifest.read_text())["ranges"][-1]["end"]
+    height = exported if height is None else height
+    if not 0 < height <= exported:
+        raise RuntimeError(f"Choose a height from 1 to {exported}, the last exported block.")
+    (data / "utxo").mkdir(exist_ok=True)
+    sql = SNAPSHOT_SQL.format(height=height, memory=max(1, int(docker_memory_gb() / 2)))
+    out = subprocess.run(
+        [*COMPOSE, "--profile", "notebook", "run", "--rm", "--no-deps", "-T",
+         "--user", f"{env['HOST_UID']}:{env['HOST_GID']}", "-v", f"{data}:/data",
+         "--entrypoint", "python", "notebook", "-c",
+         "import duckdb, sys; print(*duckdb.connect().execute(sys.stdin.read()).fetchone())"],
+        cwd=ROOT, input=sql, capture_output=True, text=True,
+    )
+    shutil.rmtree(data / "utxo" / ".tmp", ignore_errors=True)
+    if out.returncode:
+        raise RuntimeError(out.stderr.strip().splitlines()[-1] if out.stderr.strip() else "snapshot failed")
+    count, amount = out.stdout.strip().splitlines()[-1].split()
+    print(f"UTXO set at block {height:,}: {int(count):,} outputs, {int(amount) / 1e8:,.8f} BTC, "
+          f"in {data / 'utxo' / f'{height}.parquet'}.")
+
+
+def restore(archive: Path) -> None:
+    """Restore the configuration, then start and put back the databases, notebooks and onion keys."""
+    if ENV.exists() or LOCAL.exists():
+        raise RuntimeError("This folder is already set up. Restore into a fresh copy of the repository.")
+    check_docker()
+    with tarfile.open(archive) as tar:
+        names = tar.getnames()
+        safe = {"filter": "data"} if hasattr(tarfile, "data_filter") else {}  # Python 3.12+
+        tar.extractall(ROOT, members=[m for m in tar.getmembers()
+                                      if m.name == ".env" or m.name.startswith("local")], **safe)
+        parts = {name: tar.extractfile(name).read() for name in names
+                 if name in ("mempool.sql", "notebooks.tar", "onion-keys.tar")}
+    start([])
+    if "onion-keys.tar" in parts:  # the same onion addresses as before
+        compose("stop", "onion")
+        subprocess.run([*COMPOSE, "run", "--rm", "--no-deps", "-T", "--entrypoint", "tar", "onion",
+                        "-C", "/var/lib/tor", "-xf", "-"], cwd=ROOT, input=parts["onion-keys.tar"], check=True)
+        compose("start", "onion")
+    if "mempool.sql" in parts:
+        until_healthy("mempool-db")
+        subprocess.run([*COMPOSE, "exec", "-T", "mempool-db", "sh", "-c",
+                        'mariadb -u mempool -p"$MARIADB_PASSWORD" mempool'],
+                       cwd=ROOT, input=parts["mempool.sql"], check=True)
+    if "notebooks.tar" in parts:
+        until_healthy("notebook")
+        subprocess.run([*COMPOSE, "exec", "-T", "notebook", "tar", "-C", "work", "-xf", "-"],
+                       cwd=ROOT, input=parts["notebooks.tar"], check=True)
+    print(f"Restored from {archive}. ./workbench status shows the progress.")
+
+
+def until_healthy(service: str, timeout: int = 300) -> None:
+    for _ in range(timeout // 5):
+        state = capture([*COMPOSE, "ps", "--format", "{{.Health}}", service]).strip()
+        if state == "healthy":
+            return
+        time.sleep(5)
+    raise RuntimeError(f"{service} did not become healthy.")
 
 
 def update() -> None:

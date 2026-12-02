@@ -3,8 +3,8 @@
 use std::sync::Arc;
 
 use arrow::array::{
-    ArrayRef, BinaryArray, BooleanArray, FixedSizeBinaryBuilder, Int32Array, Int64Array,
-    RecordBatch, StringArray, TimestampMicrosecondArray, UInt32Array,
+    ArrayRef, BinaryArray, BinaryBuilder, BooleanArray, FixedSizeBinaryBuilder, Int32Array,
+    Int64Array, ListBuilder, RecordBatch, StringArray, TimestampMicrosecondArray, UInt32Array,
 };
 use arrow::datatypes::{DataType, Field, Schema, SchemaRef, TimeUnit};
 use bitcoin::hashes::Hash;
@@ -13,6 +13,17 @@ use parquet::basic::{Compression, ZstdLevel};
 use parquet::file::properties::WriterProperties;
 
 pub const TABLES: [&str; 4] = ["blocks", "transactions", "inputs", "outputs"];
+/// Optional fifth table: the witness items of each input, about 200 GB more on mainnet.
+pub const WITNESSES: &str = "witnesses";
+
+/// The tables written, in order.
+pub fn table_names(witness: bool) -> Vec<&'static str> {
+    let mut names = TABLES.to_vec();
+    if witness {
+        names.push(WITNESSES);
+    }
+    names
+}
 
 /// Hashes as shown by explorers and RPC (reversed byte order), so hex(txid) matches.
 fn display<H: Hash<Bytes = [u8; 32]>>(hash: H) -> [u8; 32] {
@@ -116,11 +127,26 @@ pub struct Rows {
     o_type: Vec<&'static str>,
     o_address: Vec<Option<String>>,
     o_script: Vec<Vec<u8>>,
+    // witnesses (only with the option)
+    witness: bool,
+    w_height: Vec<u32>,
+    w_txid: Vec<[u8; 32]>,
+    w_vin: Vec<u32>,
+    w_items: Vec<Vec<Vec<u8>>>,
 }
 
 impl Rows {
-    pub fn from_block(height: u32, block: &Block, spent: &[Vec<TxOut>], network: Network) -> Self {
-        let mut rows = Rows::default();
+    pub fn from_block(
+        height: u32,
+        block: &Block,
+        spent: &[Vec<TxOut>],
+        network: Network,
+        witness: bool,
+    ) -> Self {
+        let mut rows = Rows {
+            witness,
+            ..Rows::default()
+        };
         let mut block_fees = 0;
         for (index, tx) in block.txdata.iter().enumerate() {
             let txid = display(tx.compute_txid());
@@ -164,6 +190,13 @@ impl Rows {
                 rows.i_witness_items.push(input.witness.len() as u32);
                 rows.i_witness_size
                     .push(input.witness.iter().map(|w| w.len()).sum::<usize>() as u32);
+                if witness && !input.witness.is_empty() {
+                    rows.w_height.push(height);
+                    rows.w_txid.push(txid);
+                    rows.w_vin.push(vin as u32);
+                    rows.w_items
+                        .push(input.witness.iter().map(|w| w.to_vec()).collect());
+                }
             }
             for (vout, output) in tx.output.iter().enumerate() {
                 rows.o_height.push(height);
@@ -194,9 +227,9 @@ impl Rows {
     }
 
     /// One record batch per table, in the order of TABLES.
-    pub fn into_batches(self) -> [RecordBatch; 4] {
-        let s = schemas();
-        [
+    pub fn into_batches(self) -> Vec<RecordBatch> {
+        let s = schemas(self.witness);
+        let mut batches = vec![
             batch(
                 &s[0],
                 vec![
@@ -264,7 +297,26 @@ impl Rows {
                     bytes(self.o_script),
                 ],
             ),
-        ]
+        ];
+        if self.witness {
+            let mut items = ListBuilder::new(BinaryBuilder::new());
+            for input in self.w_items {
+                for item in input {
+                    items.values().append_value(item);
+                }
+                items.append(true);
+            }
+            batches.push(batch(
+                &s[4],
+                vec![
+                    u32s(self.w_height),
+                    hashes(self.w_txid),
+                    u32s(self.w_vin),
+                    Arc::new(items.finish()),
+                ],
+            ));
+        }
+        batches
     }
 }
 
@@ -277,7 +329,7 @@ pub fn writer_properties() -> WriterProperties {
         .build()
 }
 
-pub fn schemas() -> [SchemaRef; 4] {
+pub fn schemas(witness: bool) -> Vec<SchemaRef> {
     use DataType::*;
     let hash = || FixedSizeBinary(32);
     let field = |name: &str, kind: DataType, nullable: bool| Field::new(name, kind, nullable);
@@ -338,8 +390,21 @@ pub fn schemas() -> [SchemaRef; 4] {
             field("address", Utf8, true),
             field("script_pubkey", Binary, false),
         ],
+        vec![
+            field("height", UInt32, false),
+            field("txid", hash(), false),
+            field("vin", UInt32, false),
+            field(
+                "items",
+                List(Arc::new(Field::new("item", Binary, true))),
+                false,
+            ),
+        ],
     ]
+    .into_iter()
+    .take(if witness { 5 } else { 4 })
     .map(|fields| Arc::new(Schema::new(fields)))
+    .collect()
 }
 
 fn batch(schema: &SchemaRef, columns: Vec<ArrayRef>) -> RecordBatch {
@@ -375,7 +440,10 @@ mod tests {
     fn genesis_block_rows() {
         let block = genesis_block(Network::Bitcoin);
         let [blocks, transactions, inputs, outputs] =
-            Rows::from_block(0, &block, &[vec![]], Network::Bitcoin).into_batches();
+            &Rows::from_block(0, &block, &[vec![]], Network::Bitcoin, false).into_batches()[..]
+        else {
+            panic!()
+        };
         assert_eq!((blocks.num_rows(), transactions.num_rows()), (1, 1));
         assert_eq!((inputs.num_rows(), outputs.num_rows()), (0, 1));
         let hash = blocks
@@ -404,6 +472,39 @@ mod tests {
             .downcast_ref::<StringArray>()
             .unwrap();
         assert_eq!(kind.value(0), "p2pk");
+    }
+
+    #[test]
+    fn witness_rows() {
+        use bitcoin::{OutPoint, Sequence, Transaction, TxIn, Witness, absolute, transaction};
+        let mut block = genesis_block(Network::Regtest);
+        let spender = Transaction {
+            version: transaction::Version::TWO,
+            lock_time: absolute::LockTime::ZERO,
+            input: vec![TxIn {
+                previous_output: OutPoint::new(block.txdata[0].compute_txid(), 0),
+                script_sig: bitcoin::ScriptBuf::new(),
+                sequence: Sequence::MAX,
+                witness: Witness::from_slice(&[vec![1u8, 2], vec![3]]),
+            }],
+            output: vec![],
+        };
+        block.txdata.push(spender);
+        let spent = [vec![], vec![block.txdata[0].output[0].clone()]];
+        let batches = Rows::from_block(1, &block, &spent, Network::Regtest, true).into_batches();
+        assert_eq!(batches.len(), 5);
+        let items = batches[4]
+            .column(3)
+            .as_any()
+            .downcast_ref::<arrow::array::ListArray>()
+            .unwrap();
+        assert_eq!(items.value_length(0), 2);
+        assert_eq!(
+            Rows::from_block(1, &block, &spent, Network::Regtest, false)
+                .into_batches()
+                .len(),
+            4
+        );
     }
 
     #[test]

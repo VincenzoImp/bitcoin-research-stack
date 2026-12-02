@@ -7,10 +7,12 @@
 | `./workbench init` | asks the five choices, writes `.env` and `local/` with new passwords |
 | `./workbench set CHOICE VALUE` | changes `use`, `privacy`, `access` or `storage` |
 | `./workbench up [MODULE ...]` | starts the node and the modules of your choices, or the ones named |
-| `./workbench status` | choices, sync progress, addresses and passwords, disk use |
+| `./workbench status [--json]` | choices, sync progress, addresses and passwords, disk use |
 | `./workbench logs [SERVICE]` | follows logs |
 | `./workbench down` | stops everything and keeps the data. Run it before rebooting: the node may need minutes to save its cache, longer than Docker waits at shutdown. |
 | `./workbench backup` | archives the configuration, the explorer database, your notebooks and the onion keys |
+| `./workbench restore ARCHIVE` | sets up a fresh copy of the repository from a backup, with the same onion addresses |
+| `./workbench snapshot [HEIGHT]` | writes the UTXO set at a height to `data/utxo/` |
 | `./workbench update` | pulls the latest version and restarts |
 
 Every choice is also a flag of `init`, such as `./workbench init --network signet --use research`. The modules, for a custom set: `explorer`, `data`, `mempool-events`, `notebook`, `monitoring`.
@@ -24,7 +26,7 @@ Every choice is also a flag of `init`, such as `./workbench init --network signe
 
 ## Backups and updates
 
-`./workbench backup` writes an archive to `backups/`. It leaves out the chain and its indexes, which can be rebuilt, and `data/`, which is large; copy `data/mempool` yourself if you need it, as it can't be rebuilt.
+`./workbench backup` writes an archive to `backups/`; `./workbench restore` puts it back in a fresh copy of the repository. It leaves out the chain and its indexes, which can be rebuilt, and `data/`, which is large; copy `data/mempool` yourself if you need it, as it can't be rebuilt.
 
 `./workbench update` pulls this repository and restarts with the new images.
 
@@ -47,6 +49,7 @@ This repository is [MIT](../LICENSE). Each component runs as a separate program 
 | [mempool](https://github.com/mempool/mempool) | AGPL-3.0, with a trademark addendum: its name and logo are not ours |
 | [MariaDB](https://mariadb.org) | GPL-2.0 |
 | [Tor](https://www.torproject.org) | BSD-3-Clause |
+| [i2pd](https://i2pd.website) | BSD-3-Clause |
 | [DuckDB](https://duckdb.org) | MIT |
 | [JupyterLab](https://jupyter.org) | BSD-3-Clause |
 | [Prometheus](https://prometheus.io) | Apache-2.0 |

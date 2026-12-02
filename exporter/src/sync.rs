@@ -17,7 +17,7 @@ use rayon::prelude::*;
 use serde_json::{Value, json};
 
 use crate::rest::Rest;
-use crate::tables::{Rows, TABLES, schemas, writer_properties};
+use crate::tables::{Rows, WITNESSES, schemas, table_names, writer_properties};
 
 const PERIOD: u32 = 2016;
 const CHUNK: u32 = 64; // blocks fetched together (by --jobs threads), then written in order
@@ -27,6 +27,7 @@ pub struct Options {
     pub dir: PathBuf,
     pub confirmations: u32,
     pub follow: bool,
+    pub witness: bool,
 }
 
 #[derive(Clone)]
@@ -37,7 +38,7 @@ struct Range {
 }
 
 pub fn run(rest: &Rest, options: &Options) -> Result<()> {
-    for table in TABLES {
+    for table in table_names(options.witness) {
         fs::create_dir_all(options.dir.join(table))?;
     }
     let mut waited = false;
@@ -57,7 +58,13 @@ pub fn run(rest: &Rest, options: &Options) -> Result<()> {
         let mut ranges = load_manifest(&options.dir, info.network)?;
         drop_reorganized(rest, &options.dir, &mut ranges, info.network)?;
         remove_strays(&options.dir, &ranges)?;
-        merge_finished_periods(rest, &options.dir, &mut ranges, info.network)?;
+        merge_finished_periods(
+            rest,
+            &options.dir,
+            &mut ranges,
+            info.network,
+            options.witness,
+        )?;
 
         let target = info.height + 1 - options.confirmations.min(info.height + 1);
         let mut next = ranges.last().map_or(0, |r| r.end + 1);
@@ -70,14 +77,28 @@ pub fn run(rest: &Rest, options: &Options) -> Result<()> {
             }
             let started = Instant::now();
             let previous = ranges.last().map(|r| r.end_hash);
-            let range = export(rest, &options.dir, next, end, previous, info.network)?;
+            let range = export(
+                rest,
+                &options.dir,
+                next,
+                end,
+                previous,
+                info.network,
+                options.witness,
+            )?;
             eprintln!(
                 "Blocks {next}-{end} exported in {:.1} s.",
                 started.elapsed().as_secs_f64()
             );
             ranges.push(range);
             save_manifest(&options.dir, &ranges, info.network)?;
-            merge_finished_periods(rest, &options.dir, &mut ranges, info.network)?;
+            merge_finished_periods(
+                rest,
+                &options.dir,
+                &mut ranges,
+                info.network,
+                options.witness,
+            )?;
             next = end + 1;
         }
         if !options.follow {
@@ -96,11 +117,13 @@ fn export(
     end: u32,
     mut previous: Option<BlockHash>,
     network: Network,
+    witness: bool,
 ) -> Result<Range> {
     let props = writer_properties();
     let name = file_name(start, end);
     let mut writers = Vec::new();
-    for (table, schema) in TABLES.iter().zip(schemas()) {
+    let tables = table_names(witness);
+    for (table, schema) in tables.iter().zip(schemas(witness)) {
         let file = File::create(dir.join(table).join(format!(".{name}.tmp")))?;
         writers.push(ArrowWriter::try_new(file, schema, Some(props.clone()))?);
     }
@@ -118,7 +141,7 @@ fn export(
                 if spent.len() != block.txdata.len() {
                     bail!("block {height}: spent outputs don't match the transactions");
                 }
-                let rows = Rows::from_block(height, &block, &spent, network);
+                let rows = Rows::from_block(height, &block, &spent, network, witness);
                 Ok((hash, block.header.prev_blockhash, rows))
             })
             .collect::<Result<_>>()?;
@@ -133,7 +156,7 @@ fn export(
         }
         chunk_start = chunk_end + 1;
     }
-    for (table, writer) in TABLES.iter().zip(writers) {
+    for (table, writer) in tables.iter().zip(writers) {
         writer.into_inner()?.sync_all()?; // on disk before the manifest lists it
         let folder = dir.join(table);
         fs::rename(
@@ -154,6 +177,7 @@ fn merge_finished_periods(
     dir: &Path,
     ranges: &mut Vec<Range>,
     network: Network,
+    witness: bool,
 ) -> Result<()> {
     let finished = |period: u32| ranges.iter().any(|r| r.end == period * PERIOD + PERIOD - 1);
     let mut periods: Vec<u32> = ranges.iter().map(|r| r.start / PERIOD).collect();
@@ -173,7 +197,7 @@ fn merge_finished_periods(
             .iter()
             .find(|r| r.end + 1 == start)
             .map(|r| r.end_hash);
-        let merged = export(rest, dir, start, end, previous, network)?;
+        let merged = export(rest, dir, start, end, previous, network, witness)?;
         ranges.retain(|r| r.start / PERIOD != period);
         ranges.push(merged);
         ranges.sort_by_key(|r| r.start);
@@ -215,7 +239,7 @@ fn remove_strays(dir: &Path, ranges: &[Range]) -> Result<()> {
         .iter()
         .map(|r| format!("{}.parquet", file_name(r.start, r.end)))
         .collect();
-    for table in TABLES {
+    for table in all_tables(dir) {
         for entry in fs::read_dir(dir.join(table))? {
             let path = entry?.path();
             let name = path
@@ -232,7 +256,7 @@ fn remove_strays(dir: &Path, ranges: &[Range]) -> Result<()> {
 }
 
 fn delete_files(dir: &Path, start: u32, end: u32) -> Result<()> {
-    for table in TABLES {
+    for table in all_tables(dir) {
         let path = dir
             .join(table)
             .join(format!("{}.parquet", file_name(start, end)));
@@ -241,6 +265,11 @@ fn delete_files(dir: &Path, start: u32, end: u32) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// The four tables, and the witness table if it was ever written here.
+fn all_tables(dir: &Path) -> Vec<&'static str> {
+    table_names(dir.join(WITNESSES).is_dir())
 }
 
 fn file_name(start: u32, end: u32) -> String {

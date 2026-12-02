@@ -27,7 +27,8 @@ RUN set -eu; \
 
 FROM debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0
 COPY --from=verify /out/ /usr/local/bin/
+COPY node-start /usr/local/bin/node-start
 RUN useradd --system --uid 1000 --home-dir /data bitcoin && install -d -o bitcoin -g bitcoin /data
 USER bitcoin
 VOLUME /data
-ENTRYPOINT ["bitcoind", "-datadir=/data"]
+ENTRYPOINT ["node-start"]

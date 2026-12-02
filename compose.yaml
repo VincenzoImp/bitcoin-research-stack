@@ -20,8 +20,11 @@ services:
   bitcoin:
     <<: [*service, *read-only]
     build: {context: images, dockerfile: bitcoin.Dockerfile}
-    image: docker.io/vincenzoimp/bitcoin-workbench:bitcoin-32.1
-    command: [-conf=/config/bitcoin.conf, "-dbcache=${BITCOIN_DBCACHE_MB:-450}"]
+    image: docker.io/vincenzoimp/bitcoin-workbench:bitcoin-32.1-2
+    command: ["-dbcache=${BITCOIN_DBCACHE_MB:-450}"]
+    environment:  # set by ./workbench from the privacy choice
+      PRIVACY_ARGS: "${PRIVACY_ARGS:-}"
+      PRIVACY_AFTER_SYNC: "${PRIVACY_AFTER_SYNC:-0}"
     labels: {conf-hash: "${BITCOIN_CONF_HASH:-}"}  # changes with bitcoin.conf: restarts the node
     volumes:
       - bitcoin:/data
@@ -49,7 +52,7 @@ services:
       - "${BIND:-127.0.0.1}:${WALLET_TCP_PORT:-50001}:50001"
       - "${BIND:-127.0.0.1}:${WALLET_SSL_PORT:-50002}:50002"  # SSL with a self-signed certificate
     networks: [node]
-    mem_limit: 4g
+    mem_limit: ${FULCRUM_MEM_LIMIT:-4g}  # set by ./workbench from the machine's memory
     stop_grace_period: 10m  # Fulcrum must close its database cleanly
     depends_on:
       bitcoin: {condition: service_healthy}
@@ -134,12 +137,13 @@ services:
     <<: [*service, *read-only]
     profiles: [data]
     build: {context: exporter}
-    image: docker.io/vincenzoimp/bitcoin-workbench:parquet-0.1.1
+    image: docker.io/vincenzoimp/bitcoin-workbench:parquet-0.2.0
     command: [sync, --follow]
     user: "${HOST_UID:-1000}:${HOST_GID:-1000}"
     environment:
       BITCOIN_URL: http://bitcoin:8332
       DATA_DIR: /data/chain
+      WITNESS: "${DATA_WITNESS:-false}"  # true adds the witnesses table, about 200 GB on mainnet
     volumes:
       - ${DATA_PATH:-./data}:/data
     networks: [node]
@@ -151,7 +155,7 @@ services:
     <<: [*service, *read-only]
     profiles: [mempool-events]
     build: {context: exporter}
-    image: docker.io/vincenzoimp/bitcoin-workbench:parquet-0.1.1
+    image: docker.io/vincenzoimp/bitcoin-workbench:parquet-0.2.0
     command: [mempool]
     user: "${HOST_UID:-1000}:${HOST_GID:-1000}"
     environment:
@@ -172,7 +176,7 @@ services:
     <<: *service
     profiles: [notebook]
     build: {context: ., dockerfile: images/notebook.Dockerfile}
-    image: docker.io/vincenzoimp/bitcoin-workbench:notebook-0.1.1
+    image: docker.io/vincenzoimp/bitcoin-workbench:notebook-0.2.0
     environment:
       JUPYTER_TOKEN: "${JUPYTER_TOKEN:-}"
     volumes:
@@ -187,7 +191,7 @@ services:
     <<: [*service, *read-only]
     profiles: [tor]
     build: {context: images, dockerfile: tor.Dockerfile}
-    image: docker.io/vincenzoimp/bitcoin-workbench:tor-0.4.9.15
+    image: docker.io/vincenzoimp/bitcoin-workbench:tor-0.4.9.15-2
     labels: {conf-hash: "${TOR_CONF_HASH:-}"}
     network_mode: service:bitcoin  # the node reaches it at 127.0.0.1:9050, with no DNS
     volumes:
@@ -197,15 +201,31 @@ services:
     depends_on:
       bitcoin: {condition: service_started}
 
+  i2p:  # privacy tor: I2P next to Tor, for more anonymous peers
+    <<: [*service, *read-only]
+    profiles: [tor]
+    image: purplei2p/i2pd:release-3.0.0.1@sha256:f3ff7f0e501cc6baf383a5ca2a04659e0c9c8f8e9781e86aead2aa4decd27c9a
+    command: [--sam.enabled=true, --sam.address=127.0.0.1, --sam.port=7656, --notransit,
+              --http.enabled=false, --httpproxy.enabled=false, --socksproxy.enabled=false,
+              --bob.enabled=false, --i2cp.enabled=false, --i2pcontrol.enabled=false,
+              --upnp.enabled=false]
+    network_mode: service:bitcoin  # the node reaches its SAM bridge at 127.0.0.1:7656
+    volumes:
+      - i2p:/home/i2pd/data
+    mem_limit: 256m
+    depends_on:
+      bitcoin: {condition: service_started}
+
   onion:  # access onion: onion services for the web interfaces and the wallet ports
     <<: [*service, *read-only]
     profiles: [onion]
     build: {context: images, dockerfile: tor.Dockerfile}
-    image: docker.io/vincenzoimp/bitcoin-workbench:tor-0.4.9.15
+    image: docker.io/vincenzoimp/bitcoin-workbench:tor-0.4.9.15-2
     labels: {conf-hash: "${ONION_CONF_HASH:-}"}
     volumes:
       - onion:/var/lib/tor  # the onion addresses' keys
       - ./local/onion-torrc:/etc/tor/torrc:ro
+      - ./local/onion-clients:/etc/tor/clients:ro  # keys required by the notebook and Grafana
     networks: [node, web]
     mem_limit: 256m
 
@@ -245,6 +265,7 @@ services:
       GF_ANALYTICS_CHECK_FOR_UPDATES: "false"
       GF_ANALYTICS_CHECK_FOR_PLUGIN_UPDATES: "false"
       GF_NEWS_NEWS_FEED_ENABLED: "false"
+      GF_PLUGINS_PREINSTALL_DISABLED: "true"  # no plugins downloaded at start
     volumes:
       - ./monitoring/datasources.yml:/etc/grafana/provisioning/datasources/datasources.yml:ro
       - ./monitoring/dashboards.yml:/etc/grafana/provisioning/dashboards/dashboards.yml:ro
@@ -271,4 +292,5 @@ volumes:
   prometheus:
   grafana:
   tor:
+  i2p:
   onion:
