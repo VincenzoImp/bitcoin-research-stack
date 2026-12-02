@@ -1,5 +1,6 @@
-# Publishes the images compose.yaml uses, for amd64 and arm64, when a release is
-# published. A tag that exists is never overwritten: change it in compose.yaml.
+# Publishes the images compose.yaml uses on Docker Hub, mirrored on GitHub
+# Container Registry, for amd64 and arm64, when a release is published. A tag
+# that exists is never overwritten: to publish a change, bump it in compose.yaml.
 name: Images
 on:
   release:
@@ -17,13 +18,18 @@ jobs:
     strategy:
       matrix:
         include:
-          - {name: bitcoin, context: images, file: images/bitcoin.Dockerfile}
-          - {name: bitcoin-parquet, context: exporter, file: exporter/Dockerfile}
-          - {name: notebook, context: ., file: images/notebook.Dockerfile}
+          - {image: workbench-bitcoin, mirror: bitcoin, context: images, file: images/bitcoin.Dockerfile}
+          - {image: bitcoin-parquet, mirror: bitcoin-parquet, context: exporter, file: exporter/Dockerfile}
+          - {image: workbench-notebook, mirror: notebook, context: ., file: images/notebook.Dockerfile}
+          - {image: workbench-tor, mirror: tor, context: images, file: images/tor.Dockerfile}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
       - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ghcr.io
@@ -32,12 +38,14 @@ jobs:
       - name: Find the image in compose.yaml
         id: image
         run: |
-          name="ghcr.io/${GITHUB_REPOSITORY,,}/${{ matrix.name }}"
-          tag=$(grep -oE "image: $name:[^@\" ]+" compose.yaml | head -1 | cut -d: -f3)
-          test -n "$tag"
-          echo "name=$name" >> "$GITHUB_OUTPUT"
-          echo "tag=$tag" >> "$GITHUB_OUTPUT"
-          if docker buildx imagetools inspect "$name:$tag" >/dev/null 2>&1; then
+          ref=$(grep -oE "image: docker.io/[a-z0-9-]+/${{ matrix.image }}:[^@\" ]+" compose.yaml | head -1 | cut -d' ' -f2)
+          test -n "$ref"
+          tag=${ref##*:}
+          mirror="ghcr.io/${GITHUB_REPOSITORY,,}/${{ matrix.mirror }}"
+          echo "ref=$ref" >> "$GITHUB_OUTPUT"
+          echo "tags=$ref,$mirror:$tag" >> "$GITHUB_OUTPUT"
+          echo "mirror=$mirror" >> "$GITHUB_OUTPUT"
+          if docker buildx imagetools inspect "$ref" >/dev/null 2>&1; then
             echo "exists=true" >> "$GITHUB_OUTPUT"
           fi
       - id: push
@@ -48,10 +56,10 @@ jobs:
           file: ${{ matrix.file }}
           platforms: linux/amd64,linux/arm64
           push: true
-          tags: ${{ steps.image.outputs.name }}:${{ steps.image.outputs.tag }}
+          tags: ${{ steps.image.outputs.tags }}
       - if: steps.image.outputs.exists != 'true'
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
-          subject-name: ${{ steps.image.outputs.name }}
+          subject-name: ${{ steps.image.outputs.mirror }}
           subject-digest: ${{ steps.push.outputs.digest }}
           push-to-registry: true

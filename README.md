@@ -33,21 +33,36 @@ It needs Linux with [Docker Engine](https://docs.docker.com/engine/install/) and
 
 The node always runs.
 
-| Module | What you get | Memory | Disk (mainnet) |
-|---|---|---|---|
-| *(node)* | Bitcoin Core 32.1: full archive with transaction index | 2 GB + cache | ~1 TB |
-| `explorer` | [mempool](https://github.com/mempool/mempool) explorer, and [Fulcrum](https://github.com/cculianu/Fulcrum) for your wallets | 5 GB | ~250 GB |
-| `data` | Every block, transaction, input and output as [Parquet](https://parquet.apache.org) tables | 2 GB | ~400 GB |
-| `mempool-events` | Every transaction entering or leaving the mempool, with the time seen and its fee | 0.5 GB | a few GB a month |
-| `notebook` | JupyterLab with DuckDB and example notebooks | 2 GB | — |
-| `monitoring` | Prometheus and a Grafana dashboard of the node | 1 GB | ~10 GB |
+| Module | What you get |
+|---|---|
+| *(node)* | Bitcoin Core 32.1: full archive with transaction index |
+| `explorer` | [mempool](https://github.com/mempool/mempool) explorer, and [Fulcrum](https://github.com/cculianu/Fulcrum) for your wallets |
+| `data` | Every block, transaction, input and output as [Parquet](https://parquet.apache.org) tables |
+| `mempool-events` | Every transaction entering or leaving the mempool, with the time seen and its fee |
+| `notebook` | JupyterLab with DuckDB and example notebooks |
+| `monitoring` | Prometheus and a Grafana dashboard of the node |
+
+## Resources
+
+Measured on signet (333,000 blocks, 26 GB) with every module running, on 8 cores and 12 GB. Mainnet disk sizes are estimates, scaled from those measurements and from published chain sizes.
+
+| Part | Memory at rest | CPU at rest | Disk on mainnet | First run |
+|---|---|---|---|---|
+| node | 2.2 GB + cache | under 1% | ~1 TB, +80 GB a year | sync: all cores; days on an SSD, weeks on a hard disk |
+| explorer: Fulcrum | 2.3 GB | under 1% | 250–400 GB | index: up to 5 cores and 4 GB; 1.5 hours on signet, days on mainnet |
+| explorer: mempool | 0.4 GB | ~1% | 5–20 GB | — |
+| data | 0.4 GB | none | ~400 GB, about half the block files | export: ~2 cores, 0.5 GB; 5.5 minutes on signet |
+| mempool-events | under 0.1 GB | none | a few GB a month | — |
+| notebook | 0.1 GB, up to 4 GB in queries | none | — | — |
+| monitoring | 0.5 GB | ~2% | ~10 GB a year | — |
+| **all modules** | **~6 GB** | **~6% of one core** | **~1.7–1.9 TB** | |
 
 | Machine | Fits |
 |---|---|
-| 4 cores, 8 GB, 2 TB | node, explorer, mempool-events |
-| 4–8 cores, 16 GB, 4 TB | all modules |
+| 4 cores, 8 GB, 2 TB | `use personal` |
+| 4 cores or more, 16 GB, 4 TB | `use research` or `full` |
 
-`./workbench up` gives the node's cache the memory the modules leave, and warns when memory or disk run short. The first sync takes days on an SSD and weeks on a hard disk.
+`./workbench up` gives the node's cache the memory the modules leave, and warns when memory or disk run short. Indexing is the heavy part; at rest the machine is almost idle.
 
 To try it first, choose `signet`: a test network of about 30 GB, synced in about half an hour on a laptop.
 
@@ -117,9 +132,28 @@ Node options go in `local/bitcoin.conf`, then `./workbench up`. The cache size i
 - **Verified node.** The Bitcoin Core image is built from the official release, and only if at least 5 of the builders in [guix.sigs](https://github.com/bitcoin-core/guix.sigs) signed it with valid keys.
 - **Least privilege.** RPC is not published outside Docker, and each service has its own login, limited to the calls it makes. Core's REST interface, read-only, is open to the stack's containers. Containers drop all Linux capabilities, and most have a read-only file system.
 - **No phoning home.** mempool's price and mining-pool updates are off, as are Grafana's analytics.
-- **Pinned versions.** Third-party images are pinned by digest. This project's images are built by CI from this repository, with provenance attestations, and a published version never changes. Dependabot proposes updates.
+- **Pinned versions.** Third-party images are pinned by digest. This project's images are built by CI from this repository, with provenance attestations on the GHCR mirror, and a published version never changes. Dependabot proposes updates.
 
 Back up `.env`, `local/` and `backups/`: they hold the passwords. The chain and its indexes can be rebuilt; `data/mempool` cannot.
+
+## Licenses
+
+Everything here is open source. This repository's code is [MIT](LICENSE). The components run as separate programs, each under its own license:
+
+| Component | License |
+|---|---|
+| [Bitcoin Core](https://github.com/bitcoin/bitcoin) | MIT |
+| [Fulcrum](https://github.com/cculianu/Fulcrum) | GPL-3.0 |
+| [mempool](https://github.com/mempool/mempool) | AGPL-3.0, with a trademark addendum: its name and logo are not ours |
+| [MariaDB](https://mariadb.org) | GPL-2.0 |
+| [Tor](https://www.torproject.org) | BSD-3-Clause |
+| [DuckDB](https://duckdb.org) | MIT |
+| [JupyterLab](https://jupyter.org) | BSD-3-Clause |
+| [Prometheus](https://prometheus.io) | Apache-2.0 |
+| [Grafana](https://grafana.com/oss/grafana/) | AGPL-3.0 |
+| [bitcoin-prometheus-exporter](https://github.com/jvstein/bitcoin-prometheus-exporter) | BSD-3-Clause |
+
+This project's images are on Docker Hub ([`vincenzoimp/workbench-bitcoin`](https://hub.docker.com/r/vincenzoimp/workbench-bitcoin), [`bitcoin-parquet`](https://hub.docker.com/r/vincenzoimp/bitcoin-parquet), [`workbench-notebook`](https://hub.docker.com/r/vincenzoimp/workbench-notebook), [`workbench-tor`](https://hub.docker.com/r/vincenzoimp/workbench-tor)), mirrored on `ghcr.io/vincenzoimp/bitcoin-workbench`. `workbench-bitcoin` is an unofficial build of Bitcoin Core, verified as described above.
 
 ## Works with
 

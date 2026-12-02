@@ -35,14 +35,14 @@ NETWORKS = {  # name: (bitcoin.conf chain, mempool network)
     "testnet4": ("testnet4", "testnet4"),
     "regtest": ("regtest", "regtest"),
 }
-# Typical memory (GB) and mainnet disk (GB) of the node and of each module.
+# Memory (GB) and mainnet disk (GB) to plan for, from measurements on signet (see README).
 NODE = {"memory": 2, "disk": 1000}
 MODULES = {
-    "explorer": {"memory": 5, "disk": 250},
-    "data": {"memory": 2, "disk": 400},
-    "mempool-events": {"memory": 0.5, "disk": 20},
+    "explorer": {"memory": 5, "disk": 300},  # Fulcrum peaks at 4 GB while indexing
+    "data": {"memory": 1, "disk": 400},
+    "mempool-events": {"memory": 0.1, "disk": 20},
     "notebook": {"memory": 2, "disk": 0},
-    "monitoring": {"memory": 1, "disk": 10},
+    "monitoring": {"memory": 0.5, "disk": 10},
 }
 # What each service may ask the node. Anything else is refused.
 RPC_USERS = {
@@ -170,6 +170,7 @@ def init_config(given: dict) -> None:
         ENV,
         "".join(f"{name.upper()}={value}\n" for name, value in choices.items())
         + f"MEMPOOL_NETWORK={mempool_network}\n"
+        + f"MEMPOOL_ROOT_NETWORK={'' if network == 'mainnet' else mempool_network}\n"
         + "".join(
             f"MEMPOOL_{name.upper()}_ENABLED={str(name == mempool_network).lower()}\n"
             for name in ("mainnet", "signet", "testnet4", "regtest")
@@ -321,7 +322,9 @@ def complete_config() -> None:
     if "USE" not in env:  # configured before choices existed: keep its modules
         set_env("USE", "custom")
         set_env("MODULES", env.get("COMPOSE_PROFILES", ""))
-    for key, default in (("ACCESS", "local"), ("PRIVACY", "standard"), ("STORAGE", "docker")):
+    for key, default in (("ACCESS", "local"), ("PRIVACY", "standard"), ("STORAGE", "docker"),
+                         ("MEMPOOL_ROOT_NETWORK", "" if env.get("NETWORK") == "mainnet"
+                          else env.get("MEMPOOL_NETWORK", ""))):
         if key not in env:
             set_env(key, default)
     for key, size in SECRETS.items():
