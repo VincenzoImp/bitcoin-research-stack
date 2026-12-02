@@ -1,6 +1,6 @@
 # Use ./workbench rather than docker compose directly: it writes .env and local/,
 # picks the modules (COMPOSE_PROFILES) and sizes the node's cache.
-# Local changes go in compose.override.yaml, which Compose reads automatically.
+# Local changes go in compose.override.yaml, which ./workbench includes.
 name: bitcoin-workbench
 
 x-read-only: &read-only
@@ -46,8 +46,8 @@ services:
       - fulcrum:/data
       - ./local/fulcrum.conf:/config/fulcrum.conf:ro
     ports:
-      - "${WALLET_BIND:-127.0.0.1}:${WALLET_TCP_PORT:-50001}:50001"  # Electrum TCP, for wallets
-      - "${WALLET_BIND:-127.0.0.1}:${WALLET_SSL_PORT:-50002}:50002"  # Electrum SSL, self-signed
+      - "${BIND:-127.0.0.1}:${WALLET_TCP_PORT:-50001}:50001"  # Electrum TCP, for wallets
+      - "${BIND:-127.0.0.1}:${WALLET_SSL_PORT:-50002}:50002"  # Electrum SSL, self-signed
     networks: [node]
     mem_limit: 4g
     stop_grace_period: 10m  # Fulcrum must close its database cleanly
@@ -122,7 +122,7 @@ services:
       TESTNET4_ENABLED: "${MEMPOOL_TESTNET4_ENABLED:-false}"
       REGTEST_ENABLED: "${MEMPOOL_REGTEST_ENABLED:-false}"
     ports:
-      - "${EXPLORER_BIND:-127.0.0.1}:${EXPLORER_PORT:-8080}:8080"
+      - "${BIND:-127.0.0.1}:${EXPLORER_PORT:-8080}:8080"
     networks: [web]
     mem_limit: 256m
     depends_on:
@@ -139,7 +139,7 @@ services:
       BITCOIN_URL: http://bitcoin:8332
       DATA_DIR: /data/chain
     volumes:
-      - ./data:/data
+      - ${DATA_PATH:-./data}:/data
     networks: [node]
     mem_limit: 4g
     depends_on:
@@ -159,7 +159,7 @@ services:
       RPC_USER: exporter
       RPC_PASSWORD: "${EXPORTER_RPC_PASSWORD:-}"
     volumes:
-      - ./data:/data
+      - ${DATA_PATH:-./data}:/data
     networks: [node]
     mem_limit: 512m
     stop_grace_period: 1m  # writes the last events on stop
@@ -174,10 +174,10 @@ services:
     environment:
       JUPYTER_TOKEN: "${JUPYTER_TOKEN:-}"
     volumes:
-      - ./data:/home/jovyan/data:ro
+      - ${DATA_PATH:-./data}:/home/jovyan/data:ro
       - notebooks:/home/jovyan/work
     ports:
-      - "${NOTEBOOK_BIND:-127.0.0.1}:${NOTEBOOK_PORT:-8888}:8888"
+      - "${BIND:-127.0.0.1}:${NOTEBOOK_PORT:-8888}:8888"
     networks: [web]
     mem_limit: 4g
 
@@ -223,7 +223,7 @@ services:
       - ./monitoring/dashboards:/etc/grafana/dashboards:ro
       - grafana:/var/lib/grafana
     ports:
-      - "${GRAFANA_BIND:-127.0.0.1}:${GRAFANA_PORT:-3000}:3000"
+      - "${BIND:-127.0.0.1}:${GRAFANA_PORT:-3000}:3000"
     networks: [monitoring, web]
     mem_limit: 512m
 

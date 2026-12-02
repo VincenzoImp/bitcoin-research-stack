@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """Run a Bitcoin node with optional research modules.
 
-  ./workbench init [--network NETWORK]   write configuration and credentials
-  ./workbench up [MODULE ...]            start the node and the chosen modules
-  ./workbench status                     sync progress, addresses and disk use
+  ./workbench init                       a few questions, then configuration and passwords
+  ./workbench set CHOICE VALUE           change a choice made at init (use, access, storage)
+  ./workbench up [MODULE ...]            start the node and the modules of your choices
+  ./workbench status                     choices, sync progress, addresses and disk use
   ./workbench logs [SERVICE]             follow logs
   ./workbench down                       stop everything (data is kept)
   ./workbench backup                     archive configuration, databases and notebooks
@@ -13,10 +14,12 @@
 import argparse
 import hashlib
 import hmac
+import ipaddress
 import json
 import os
 import re
 import secrets
+import shutil
 import subprocess
 import sys
 import tarfile
@@ -26,7 +29,6 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent
 ENV = ROOT / ".env"
 LOCAL = ROOT / "local"
-DATA = ROOT / "data"
 NETWORKS = {  # name: (bitcoin.conf chain, mempool network)
     "mainnet": ("main", "mainnet"),
     "signet": ("signet", "signet"),
@@ -59,6 +61,23 @@ RPC_USERS = {
     "getmemoryinfo,getmempoolinfo,getnettotals,getnetworkhashps,getnetworkinfo,getrpcinfo,"
     "listbanned,uptime",
 }
+# What each use starts, besides the node.
+USES = {
+    "personal": ["explorer"],
+    "research": ["explorer", "data", "mempool-events", "notebook"],
+    "full": ["explorer", "data", "mempool-events", "notebook", "monitoring"],
+}
+CHOICES = {  # name: (values, default, question)
+    "network": (list(NETWORKS), "mainnet", "Network"),
+    "use": (list(USES), "personal", "Use: personal (wallets, explorer), research (+ data, notebook), full (+ monitoring)"),
+    "privacy": (["standard"], "standard", "Privacy"),  # tor comes next
+    "access": (None, "local", "Access: local (this machine), lan (home network and VPNs), or one address to listen on"),
+    "storage": (None, "docker", "Storage: docker, or a folder for the chain, indexes and data"),
+}
+# Volumes and the user that owns each, for storage in a folder.
+VOLUMES = {"bitcoin": "1000:1000", "fulcrum": "0:0", "mempool-db": "999:999",
+           "notebooks": "1000:100", "prometheus": "65534:65534", "grafana": "472:0"}
+HELPER_IMAGE = "debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0"
 SECRETS = {"MEMPOOL_DB_PASSWORD": 32, "JUPYTER_TOKEN": 24, "GRAFANA_PASSWORD": 12}  # name: bytes
 MIN_CACHE_MB, MAX_CACHE_MB = 450, 12000  # a cache larger than the chainstate doesn't help
 COMPOSE = ["docker", "compose"]
@@ -71,10 +90,14 @@ def main() -> None:
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )
     commands = parser.add_subparsers(dest="command", required=True, metavar="COMMAND")
-    init = commands.add_parser("init", help="write configuration and credentials")
-    init.add_argument("--network", choices=NETWORKS, default="mainnet")
+    init = commands.add_parser("init", help="a few questions, then configuration and passwords")
+    for name, (values, _, _) in CHOICES.items():
+        init.add_argument(f"--{name}", choices=values)
+    choose = commands.add_parser("set", help="change a choice made at init")
+    choose.add_argument("choice", choices=["use", "access", "storage"])
+    choose.add_argument("value")
     up = commands.add_parser("up", help="start the node and modules")
-    up.add_argument("modules", nargs="*", choices=list(MODULES), metavar="MODULE")
+    up.add_argument("modules", nargs="*", metavar="MODULE", help=", ".join(MODULES))
     commands.add_parser("status", help="sync progress, addresses and disk use")
     logs = commands.add_parser("logs", help="follow logs")
     logs.add_argument("service", nargs="?")
@@ -82,9 +105,11 @@ def main() -> None:
     commands.add_parser("backup", help="archive configuration, databases and notebooks")
     commands.add_parser("update", help="get the latest version and restart")
     args = parser.parse_args()
+    use_env_for_compose()
     try:
         {
-            "init": lambda: init_config(args.network),
+            "init": lambda: init_config({k: getattr(args, k) for k in CHOICES}),
+            "set": lambda: set_choice(args.choice, args.value),
             "up": lambda: start(args.modules),
             "status": status,
             "logs": lambda: compose("logs", "-f", "--tail", "50", *filter(None, [args.service])),
@@ -101,42 +126,139 @@ def main() -> None:
 # Configuration
 
 
-def init_config(network: str) -> None:
+def init_config(given: dict) -> None:
     if ENV.exists() or LOCAL.exists():
         raise RuntimeError("Already initialized. Keep .env and local/: they hold the credentials.")
     check_docker()
+    choices = {}
+    for name, (values, default, question) in CHOICES.items():
+        value = given[name]
+        while value is None and sys.stdin.isatty() and (values is None or len(values) > 1):
+            options = f" [{'/'.join(values)}]" if values else ""
+            try:
+                answer = input(f"{question}{options} ({default}): ").strip() or default
+            except EOFError:
+                raise RuntimeError("Stopped. Nothing was written.") from None
+            try:
+                value = check_choice(name, answer)
+            except RuntimeError as error:
+                print(error)
+        choices[name] = check_choice(name, value or default)
+    network = choices["network"]
     chain, mempool_network = NETWORKS[network]
-    # The exporters write data/ as this user, so the files are yours. Under sudo, the caller.
+    # The exporters write their files as this user, so the files are yours. Under sudo, the caller.
     uid = int(os.environ.get("SUDO_UID", os.getuid()) or 1000)
     gid = int(os.environ.get("SUDO_GID", os.getgid()) or 1000)
-    DATA.mkdir(exist_ok=True)
-    DATA.chmod(0o755)  # the notebook reads it
-    if os.getuid() == 0:
-        os.chown(DATA, uid, gid)
     LOCAL.mkdir()
     fulcrum_password = secrets.token_hex(32)
     write(
         ENV,
-        f"NETWORK={network}\n"
-        f"MEMPOOL_NETWORK={mempool_network}\n"
+        "".join(f"{name.upper()}={value}\n" for name, value in choices.items())
+        + f"MEMPOOL_NETWORK={mempool_network}\n"
         + "".join(
             f"MEMPOOL_{name.upper()}_ENABLED={str(name == mempool_network).lower()}\n"
             for name in ("mainnet", "signet", "testnet4", "regtest")
         )
         + f"FULCRUM_RPC_PASSWORD={fulcrum_password}\n"
-        f"HOST_UID={uid}\nHOST_GID={gid}\n"
-        "COMPOSE_PROFILES=\n",
+        f"HOST_UID={uid}\nHOST_GID={gid}\n",
     )
     write(LOCAL / "bitcoin.conf", bitcoin_conf(chain))
     (LOCAL / "bitcoin.conf").chmod(0o644)  # only password hashes; the node's user must read it
     write(LOCAL / "fulcrum.conf", fulcrum_conf(fulcrum_password))
     complete_config()
-    print(f"Configured for {network}. Next: ./workbench up [{' '.join(MODULES)}]")
+    print("Configured: " + describe(read_env()) + ". Next: ./workbench up")
+
+
+def check_choice(name: str, value: str) -> str:
+    values = CHOICES[name][0]
+    if values is not None and value not in values:
+        raise RuntimeError(f"{name} must be one of: {', '.join(values)}.")
+    if name == "access" and value not in ("local", "lan"):
+        try:
+            ipaddress.IPv4Address(value)
+        except ValueError:
+            raise RuntimeError("access must be local, lan, or an IPv4 address of this machine.") from None
+    if name == "storage" and value != "docker":
+        path = Path(value).expanduser().absolute()
+        if not re.fullmatch(r"[A-Za-z0-9._/ -]+", str(path)):
+            raise RuntimeError("Use a folder path with letters, digits, spaces, '.', '_', '-' and '/' only.")
+        if not path.is_dir() or not os.access(path, os.W_OK):
+            raise RuntimeError(f"{path} must be an existing folder you can write to.")
+        print(f"{path}: {shutil.disk_usage(path).free / 1e9:,.0f} GB free.")
+        return str(path)
+    return value
+
+
+def set_choice(name: str, value: str) -> None:
+    env = read_env()
+    value = check_choice(name, value)
+    in_use = existing_volumes() or any(data_path(env).glob("*"))
+    if name == "storage" and value != env.get("STORAGE") and in_use:
+        raise RuntimeError(f"Data exists in the current storage ({env.get('STORAGE')}). Move it, or "
+                           "remove it, before changing storage.")
+    set_env(name.upper(), value)
+    print(f"{name} = {value}. Apply with ./workbench up.")
+
+
+def prepare_storage(env: dict) -> None:
+    """Point the volumes and data/ at the chosen storage, and the compose files at them."""
+    files = ["compose.yaml"]
+    storage = env.get("STORAGE", "docker")
+    if storage == "docker":
+        data = ROOT / "data"
+        data.mkdir(exist_ok=True)
+        data.chmod(0o755)  # the notebook reads it
+        if os.getuid() == 0:
+            os.chown(data, int(env["HOST_UID"]), int(env["HOST_GID"]))
+    else:
+        data = Path(storage) / "data"
+        owners = {**VOLUMES, "data": f"{env['HOST_UID']}:{env['HOST_GID']}"}
+        missing = {name: owner for name, owner in owners.items() if not (Path(storage) / name).exists()}
+        if missing:  # create them as root, in a container, with each service's owner
+            script = " && ".join(f"mkdir /s/{name} && chown {owner} /s/{name}" for name, owner in missing.items())
+            done = subprocess.run(["docker", "run", "--rm", "--user", "0", "--mount",
+                                   f"type=bind,src={storage},dst=/s", HELPER_IMAGE, "sh", "-c",
+                                   script + " && chmod 755 /s/data 2>/dev/null; true"],
+                                  capture_output=True, text=True)
+            if done.returncode:
+                raise RuntimeError(f"Couldn't prepare {storage}: {done.stderr.strip()}")
+        (LOCAL / "storage.yaml").write_text(
+            f"# Written by ./workbench: volumes in {storage}.\nvolumes:\n" + "".join(
+                f"  {name}:\n    driver_opts: {{type: none, o: bind, device: {json.dumps(f'{storage}/{name}')}}}\n"
+                for name in VOLUMES))
+        files.append("local/storage.yaml")
+    if (ROOT / "compose.override.yaml").exists():
+        files.append("compose.override.yaml")
+    set_env("DATA_PATH", str(data))
+    set_env("COMPOSE_FILE", ":".join(files))
+
+
+def data_path(env: dict) -> Path:
+    return Path(env.get("DATA_PATH") or ROOT / "data")
+
+
+def project() -> str:
+    return os.environ.get("COMPOSE_PROJECT_NAME", "bitcoin-workbench")
+
+
+def existing_volumes() -> list:
+    out = capture(["docker", "volume", "ls", "-q", "--filter", f"label=com.docker.compose.project={project()}"])
+    return out.split()
+
+
+def describe(env: dict) -> str:
+    return " · ".join(env.get(name.upper(), "?") for name in CHOICES)
 
 
 def complete_config() -> None:
     """Add the secrets and RPC logins that newer modules need, keeping everything else."""
     env = read_env()
+    if "USE" not in env:  # configured before choices existed: keep its modules
+        set_env("USE", "custom")
+        set_env("MODULES", env.get("COMPOSE_PROFILES", ""))
+    for key, default in (("ACCESS", "local"), ("PRIVACY", "standard"), ("STORAGE", "docker")):
+        if key not in env:
+            set_env(key, default)
     for key, size in SECRETS.items():
         if not env.get(key):
             set_env(key, secrets.token_hex(size))
@@ -217,6 +339,23 @@ def read_env() -> dict:
 def set_env(key: str, value: str) -> None:
     lines = [line for line in ENV.read_text().splitlines() if not line.startswith(f"{key}=")]
     ENV.write_text("\n".join([*lines, f"{key}={value}"]) + "\n")
+    if key in COMPOSE_KEYS:
+        os.environ[key] = value
+
+
+COMPOSE_KEYS = ("COMPOSE_FILE", "COMPOSE_PROFILES")
+
+
+def use_env_for_compose() -> None:
+    """.env decides the compose files and profiles, even if the shell sets them too."""
+    if not ENV.exists():
+        return
+    env = read_env()
+    for key in COMPOSE_KEYS:
+        if key in env:
+            if os.environ.get(key, env[key]) != env[key]:
+                print(f"Note: ignoring {key} from the shell; .env sets it.")
+            os.environ[key] = env[key]
 
 
 # Commands
@@ -226,15 +365,25 @@ def start(modules: list) -> None:
     read_env()
     check_docker()
     complete_config()
+    unknown = set(modules) - set(MODULES)
+    if unknown:
+        raise RuntimeError(f"Unknown module {', '.join(sorted(unknown))}. Modules: {', '.join(MODULES)}.")
+    if modules:  # an explicit list replaces the use chosen at init
+        set_env("USE", "custom")
+        set_env("MODULES", ",".join(modules))
     env = read_env()
-    modules = modules or [m for m in env.get("COMPOSE_PROFILES", "").split(",") if m]
+    modules = USES.get(env.get("USE", "personal")) or [m for m in env.get("MODULES", "").split(",") if m]
+    access = env.get("ACCESS", "local")
+    set_env("BIND", {"local": "127.0.0.1", "lan": "0.0.0.0"}.get(access, access))
+    prepare_storage(env)
+    env = read_env()
     memory = docker_memory_gb()
     need_memory = NODE["memory"] + sum(MODULES[m]["memory"] for m in modules)
     if memory < need_memory:
         print(f"Warning: Docker has {memory:.0f} GB of memory; these modules need about {need_memory:g} GB.")
     free = free_disk_gb()
     if env.get("NETWORK") == "mainnet" and free is not None:
-        used = sum(volume_sizes_gb().values()) + folder_size_gb(DATA)
+        used = sum(volume_sizes_gb(env).values()) + folder_size_gb(data_path(env))
         need_disk = NODE["disk"] + sum(MODULES[m]["disk"] for m in modules) - used
         if free < need_disk:
             print(f"Warning: {free:.0f} GB free; these modules need about {need_disk:.0f} GB more.")
@@ -264,6 +413,11 @@ def start(modules: list) -> None:
 def status() -> None:
     env = read_env()
     modules = env.get("COMPOSE_PROFILES", "").split(",")
+    print(f"Choices: {describe(env)}")
+    if env.get("ACCESS") == "lan" and shutil.which("tailscale"):
+        tailscale = capture(["tailscale", "ip", "-4"]).split()
+        if tailscale:
+            print(f"Tailscale: use {tailscale[0]} instead of {host(env)} from your tailnet.")
     info, error = rpc("getblockchaininfo")
     if info is None:
         print(f"Node: starting ({error})." if error else "Node: not running. Start it with ./workbench up.")
@@ -280,21 +434,21 @@ def status() -> None:
         ready, state = fulcrum_state()
         print(f"Fulcrum: {state}")
         if ready:
-            print(f"Explorer: http://{env.get('EXPLORER_BIND', '127.0.0.1')}:{env.get('EXPLORER_PORT', '8080')}")
+            print(f"Explorer: http://{host(env)}:{env.get('EXPLORER_PORT', '8080')}")
     if "data" in modules:
-        manifest = DATA / "chain" / "manifest.json"
+        manifest = data_path(env) / "chain" / "manifest.json"
         ranges = json.loads(manifest.read_text())["ranges"] if manifest.exists() else []
         if ranges:
-            print(f"Parquet export: up to block {ranges[-1]['end']:,} in data/chain.")
+            print(f"Parquet export: up to block {ranges[-1]['end']:,} in {data_path(env) / 'chain'}.")
         else:
             print("Parquet export: waiting for the node's sync." if info["initialblockdownload"]
                   else "Parquet export: starting.")
     if "notebook" in modules:
-        print(f"Notebook: http://{env.get('NOTEBOOK_BIND', '127.0.0.1')}:{env.get('NOTEBOOK_PORT', '8888')}/lab?token={env['JUPYTER_TOKEN']}")
+        print(f"Notebook: http://{host(env)}:{env.get('NOTEBOOK_PORT', '8888')}/lab?token={env['JUPYTER_TOKEN']}")
     if "monitoring" in modules:
-        print(f"Grafana: http://{env.get('GRAFANA_BIND', '127.0.0.1')}:{env.get('GRAFANA_PORT', '3000')} (admin / {env['GRAFANA_PASSWORD']})")
+        print(f"Grafana: http://{host(env)}:{env.get('GRAFANA_PORT', '3000')} (admin / {env['GRAFANA_PASSWORD']})")
     print("\nDisk use:")
-    for name, size in {"data": folder_size_gb(DATA), **volume_sizes_gb()}.items():
+    for name, size in {"data": folder_size_gb(data_path(env)), **volume_sizes_gb(env)}.items():
         print(f"  {name:<12} {size:8.1f} GB")
     free = free_disk_gb()
     if free is not None:
@@ -324,9 +478,9 @@ def backup() -> None:
             tar.add(path, name)
             path.unlink()
     print(f"Saved {archive}.")
-    print("Not included: the chain and indexes, which can be rebuilt, and data/, which can be large.")
+    print(f"Not included: the chain and indexes, which can be rebuilt, and {data_path(env)}, which can be large.")
     if "mempool-events" in env.get("COMPOSE_PROFILES", ""):
-        print("data/mempool cannot be rebuilt: copy it too if you need it.")
+        print(f"{data_path(env) / 'mempool'} cannot be rebuilt: copy it too if you need it.")
 
 
 def update() -> None:
@@ -376,13 +530,29 @@ def fulcrum_state():
         cwd=ROOT, capture_output=True,
     )
     if probe.returncode == 0:
-        return True, "ready. Wallets: port 50001 (TCP) or 50002 (SSL)."
+        return True, "ready. Wallets: port 50001 (TCP) or 50002 (SSL) on this machine's address."
     logs = capture([*COMPOSE, "logs", "--tail", "300", "--no-log-prefix", "fulcrum"])
     progress = re.findall(r"Processed height: (\d+), ([\d.]+)%", logs)
     if progress:
         height, percent = progress[-1]
         return False, f"indexing, block {int(height):,} ({percent}%)."
     return False, "starting, or waiting for the node."
+
+
+def host(env: dict) -> str:
+    """The address to type in a browser: this machine's, or its LAN address with access lan."""
+    access = env.get("ACCESS", "local")
+    if access not in ("local", "lan"):
+        return access
+    if access == "local":
+        return "127.0.0.1"
+    import socket
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
+        try:
+            probe.connect(("192.0.2.1", 9))  # no packet is sent; this picks the outgoing interface
+            return probe.getsockname()[0]
+        except OSError:
+            return socket.gethostname()
 
 
 def docker_memory_gb() -> float:
@@ -395,8 +565,15 @@ def free_disk_gb():
     return int(out[-1]) / 1e9 if out and out[-1].isdigit() else None
 
 
-def volume_sizes_gb() -> dict:
-    prefix = os.environ.get("COMPOSE_PROJECT_NAME", "bitcoin-workbench") + "_"
+def volume_sizes_gb(env: dict) -> dict:
+    storage = env.get("STORAGE", "docker")
+    if storage != "docker":  # folders in the storage; their files belong to the services' users
+        out = capture(["docker", "run", "--rm", "--mount", f"type=bind,src={storage},dst=/s,readonly",
+                       HELPER_IMAGE, "sh", "-c", "du -s -B1 /s/* 2>/dev/null"])
+        sizes = {line.split()[1][3:]: int(line.split()[0]) / 1e9 for line in out.splitlines() if len(line.split()) == 2}
+        sizes.pop("data", None)
+        return sizes
+    prefix = project() + "_"
     sizes = {}
     for volume in json.loads(capture(["docker", "system", "df", "-v", "--format", "{{json .Volumes}}"]) or "[]"):
         name = volume.get("Name", "")

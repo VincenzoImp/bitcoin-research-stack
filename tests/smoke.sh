@@ -12,6 +12,8 @@ cleanup() {
     cd "$work"
     if (( status != 0 )); then docker compose logs --tail 30 || true; fi
     docker compose down -t 30 -v >/dev/null 2>&1 || true
+    # The services' files belong to their own users: remove them from a container.
+    docker run --rm -v "$work:/w" debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0 rm -rf /w/storage >/dev/null 2>&1 || true
     rm -rf "$work"
     exit "$status"
 }
@@ -23,7 +25,7 @@ cd "$work"
 
 # This code, not published images; random host ports; a wallet to make
 # transactions; blocks exported at one confirmation.
-cat > test.yaml <<'YAML'
+cat > compose.override.yaml <<'YAML'
 services:
   bitcoin:
     pull_policy: build
@@ -43,10 +45,9 @@ services:
   grafana:
     ports: !override ["127.0.0.1::3000"]
 YAML
-export COMPOSE_FILE=compose.yaml:test.yaml
-
-./workbench init --network regtest
-./workbench up explorer data mempool-events notebook monitoring
+mkdir storage
+./workbench init --network regtest --use full --privacy standard --access local --storage "$work/storage"
+./workbench up
 
 cli() { docker compose exec -T bitcoin bitcoin-cli -datadir=/data -conf=/config/bitcoin.conf "$@"; }
 wait_for() {  # wait_for SECONDS DESCRIPTION COMMAND...
@@ -90,9 +91,9 @@ import json, subprocess, sys
 import duckdb
 
 tip = int(sys.argv[1])
-if json.load(open("data/chain/manifest.json"))["ranges"][-1]["end"] != tip:
+if json.load(open("storage/data/chain/manifest.json"))["ranges"][-1]["end"] != tip:
     sys.exit(1)
-for height, hash_ in duckdb.sql(f"SELECT height, lower(hex(hash)) FROM 'data/chain/blocks/*.parquet' WHERE height > {tip} - 5").fetchall():
+for height, hash_ in duckdb.sql(f"SELECT height, lower(hex(hash)) FROM 'storage/data/chain/blocks/*.parquet' WHERE height > {tip} - 5").fetchall():
     node = subprocess.run(["docker", "compose", "exec", "-T", "bitcoin", "bitcoin-cli", "-datadir=/data",
                            "-conf=/config/bitcoin.conf", "getblockhash", str(height)],
                           capture_output=True, text=True).stdout.strip()
@@ -103,7 +104,7 @@ PY
 wait_for 180 "Parquet export at the tip" exported_to "$tip"
 python3 - <<'PY'
 import duckdb
-fees = duckdb.sql("SELECT count(*), min(fee) FROM 'data/chain/transactions/*.parquet' WHERE NOT is_coinbase").fetchall()
+fees = duckdb.sql("SELECT count(*), min(fee) FROM 'storage/data/chain/transactions/*.parquet' WHERE NOT is_coinbase").fetchall()
 assert fees[0][0] == 20 and fees[0][1] > 0, fees
 PY
 
@@ -125,12 +126,12 @@ import duckdb
 
 tip, node_txs = int(sys.argv[1]), int(sys.argv[2])
 q = lambda sql: duckdb.sql(sql).fetchall()
-assert q("SELECT count(*), count(DISTINCT height), max(height) FROM 'data/chain/blocks/*.parquet'") == [(tip + 1, tip + 1, tip)]
-assert q("SELECT count(*) FROM 'data/chain/transactions/*.parquet'") == [(node_txs,)], node_txs
-unmatched = q("""SELECT count(*) FROM 'data/chain/inputs/*.parquet' i
-    ANTI JOIN 'data/chain/outputs/*.parquet' o ON o.txid = i.prev_txid AND o.vout = i.prev_vout""")
+assert q("SELECT count(*), count(DISTINCT height), max(height) FROM 'storage/data/chain/blocks/*.parquet'") == [(tip + 1, tip + 1, tip)]
+assert q("SELECT count(*) FROM 'storage/data/chain/transactions/*.parquet'") == [(node_txs,)], node_txs
+unmatched = q("""SELECT count(*) FROM 'storage/data/chain/inputs/*.parquet' i
+    ANTI JOIN 'storage/data/chain/outputs/*.parquet' o ON o.txid = i.prev_txid AND o.vout = i.prev_vout""")
 assert unmatched == [(0,)], unmatched
-events = dict(q("SELECT event, count(*) FILTER (WHERE event <> 'tx_added' OR fee > 0) FROM 'data/mempool/*.parquet' GROUP BY 1"))
+events = dict(q("SELECT event, count(*) FILTER (WHERE event <> 'tx_added' OR fee > 0) FROM 'storage/data/mempool/*.parquet' GROUP BY 1"))
 assert events.get("tx_added", 0) >= 20 and events.get("block_disconnected") == 2, events
 assert "gap" not in events, events
 print(f"Parquet: {tip + 1} blocks after a reorganization, {node_txs} transactions as on the node. Mempool events: {events}")
@@ -148,4 +149,14 @@ if docker compose logs bitcoin | grep "not allowed to call method"; then exit 1;
 ./workbench status
 ./workbench backup
 tar -tzf backups/*.tar.gz | grep -q notebooks.tar
+helper=debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0
+docker run --rm -v "$work/storage:/s" "$helper" test -s /s/bitcoin/regtest/blocks/blk00000.dat  # chain in the chosen storage
+
+# Storage can't move while data is in it.
+if ./workbench set storage docker; then echo "storage changed while in use"; exit 1; fi
+
+# Change of use: research has no monitoring.
+./workbench set use research
+./workbench up
+if docker compose ps --services --status running | grep -q grafana; then echo "grafana still running"; exit 1; fi
 echo "All checks passed."

@@ -8,16 +8,30 @@
 ```sh
 git clone https://github.com/VincenzoImp/bitcoin-workbench.git
 cd bitcoin-workbench
-./workbench init
-./workbench up explorer data
+./workbench init      # a few questions, each with a default
+./workbench up
 ./workbench status
 ```
 
 It needs Linux with [Docker Engine](https://docs.docker.com/engine/install/) and the Compose plugin, Python 3.9 or later, and an SSD. Everything stays on your machine.
 
+## Choices
+
+`./workbench init` asks five questions. Each is also a flag, such as `./workbench init --use research`, and `./workbench set use full` changes one later.
+
+| Choice | Values | Default |
+|---|---|---|
+| `network` | `mainnet`, `signet`, `testnet4`, `regtest` | `mainnet` |
+| `use` | `personal`: node and explorer. `research`: also data, mempool-events, notebook. `full`: also monitoring. | `personal` |
+| `privacy` | `standard` | `standard` |
+| `access` | `local`: this machine only. `lan`: every network of this machine. Or one of its addresses, such as its Tailscale address. | `local` |
+| `storage` | `docker`, or a folder such as `/mnt/bitcoin` for the chain, indexes and data. Fixed once data is in it. | `docker` |
+
+`./workbench up explorer data` runs a custom set of modules instead.
+
 ## Modules
 
-The node always runs. Each module is optional.
+The node always runs.
 
 | Module | What you get | Memory | Disk (mainnet) |
 |---|---|---|---|
@@ -35,19 +49,19 @@ The node always runs. Each module is optional.
 
 `./workbench up` gives the node's cache the memory the modules leave, and warns when memory or disk run short. The first sync takes days on an SSD and weeks on a hard disk.
 
-To try it first, `./workbench init --network signet` runs on the signet test network: about 30 GB, synced in about half an hour on a laptop.
+To try it first, choose `signet`: a test network of about 30 GB, synced in about half an hour on a laptop.
 
 ## Use
 
 ### Explorer and wallets
 
-The explorer is at <http://127.0.0.1:8080>. Wallets such as [Sparrow](https://sparrowwallet.com) or Electrum connect to port 50001 (TCP) or 50002 (SSL, self-signed). Fulcrum also serves addresses with very long histories.
+The explorer is on port 8080: `./workbench status` prints the address. Wallets such as [Sparrow](https://sparrowwallet.com) or Electrum connect to port 50001 (TCP) or 50002 (SSL, self-signed). Fulcrum also serves addresses with very long histories.
 
-Ports listen on this machine only. To reach them from elsewhere, use an SSH tunnel, [Tailscale](https://tailscale.com) or WireGuard. Or set `EXPLORER_BIND`, `WALLET_BIND`, `NOTEBOOK_BIND` or `GRAFANA_BIND` in `.env` to a private address and run `./workbench up`. Docker's published ports bypass host firewalls such as UFW.
+With `access local`, everything listens on this machine only; use an SSH tunnel to reach it. With `access lan`, other devices on your networks can connect. Setting `access` to the machine's [Tailscale](https://tailscale.com) address serves your tailnet only, encrypted. The notebook runs code and its token travels unencrypted over plain HTTP: prefer the Tailscale address to `lan`. Docker's published ports bypass host firewalls such as UFW, so never use `lan` on a machine with a public IP. RPC and the databases are never published.
 
 ### The blockchain in SQL
 
-The `data` module writes four tables to `data/chain/`, one file per difficulty period (2016 blocks):
+The `data` module writes four tables to `data/chain/` (in the storage folder, if you chose one), one file per difficulty period (2016 blocks):
 
 | Table | One row per | Main columns |
 |---|---|---|
@@ -79,9 +93,10 @@ The notebook's address and token, and Grafana's password, are in `./workbench st
 
 | Command | Does |
 |---|---|
-| `./workbench init [--network signet\|testnet4\|regtest]` | writes `.env` and `local/`, with new passwords |
-| `./workbench up [MODULE ...]` | starts the node and modules; without names, the last ones chosen |
-| `./workbench status` | sync progress, addresses and passwords, disk use |
+| `./workbench init` | asks the choices, writes `.env` and `local/` with new passwords |
+| `./workbench set CHOICE VALUE` | changes `use`, `access` or `storage`; `./workbench up` applies it |
+| `./workbench up [MODULE ...]` | starts the node and the modules of your choices, or the ones named |
+| `./workbench status` | choices, sync progress, addresses and passwords, disk use |
 | `./workbench logs [SERVICE]` | follows logs |
 | `./workbench down` | stops everything, keeping the data. Run it before rebooting the machine. |
 | `./workbench backup` | archives `.env`, `local/`, the explorer database and your notebooks |
