@@ -25,7 +25,7 @@ impl Rest {
         let agent = ureq::Agent::config_builder()
             .timeout_global(Some(Duration::from_secs(120)))
             .http_status_as_error(false)
-            // Keep a connection per parallel fetch: reopening them exhausts local ports.
+            // Enough idle connections for every parallel fetch: reopening them exhausts local ports.
             .max_idle_connections(64)
             .max_idle_connections_per_host(64)
             .build()

@@ -31,13 +31,10 @@ enum Command {
         #[arg(long, env = "CONFIRMATIONS", default_value_t = 6)]
         confirmations: u32,
         /// Keep running and export new blocks as they are confirmed.
-        #[arg(long, env = "FOLLOW")]
-        follow: bool,
-        /// Stop after this height (for tests and samples).
         #[arg(long)]
-        stop_at: Option<u32>,
+        follow: bool,
         /// Blocks fetched in parallel.
-        #[arg(long, env = "JOBS", default_value_t = 8)]
+        #[arg(long, default_value_t = 8)]
         jobs: usize,
     },
     /// Record every mempool event (transaction added or removed, block connected) as it happens.
@@ -54,7 +51,7 @@ enum Command {
         #[arg(long, env = "RPC_PASSWORD", hide_env_values = true)]
         rpc_password: String,
         /// Minutes of events per file.
-        #[arg(long, env = "ROTATE_MINUTES", default_value_t = 10)]
+        #[arg(long, default_value_t = 10)]
         rotate_minutes: u64,
     },
 }
@@ -67,7 +64,6 @@ fn main() -> Result<()> {
             dir,
             confirmations,
             follow,
-            stop_at,
             jobs,
         } => {
             rayon::ThreadPoolBuilder::new()
@@ -79,7 +75,6 @@ fn main() -> Result<()> {
                     dir,
                     confirmations: confirmations.max(1),
                     follow,
-                    stop_at,
                 },
             )
         }

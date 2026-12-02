@@ -9,6 +9,8 @@ use arrow::array::{
 use arrow::datatypes::{DataType, Field, Schema, SchemaRef, TimeUnit};
 use bitcoin::hashes::Hash;
 use bitcoin::{Address, Block, Network, Script, TxOut};
+use parquet::basic::{Compression, ZstdLevel};
+use parquet::file::properties::WriterProperties;
 
 pub const TABLES: [&str; 4] = ["blocks", "transactions", "inputs", "outputs"];
 
@@ -19,8 +21,7 @@ fn display<H: Hash<Bytes = [u8; 32]>>(hash: H) -> [u8; 32] {
     bytes
 }
 
-pub fn script_type(script: &Script) -> &'static str {
-    let bytes = script.as_bytes();
+fn script_type(script: &Script) -> &'static str {
     if script.is_p2pkh() {
         "p2pkh"
     } else if script.is_p2wpkh() {
@@ -31,7 +32,7 @@ pub fn script_type(script: &Script) -> &'static str {
         "p2sh"
     } else if script.is_p2wsh() {
         "p2wsh"
-    } else if bytes == [0x51, 0x02, 0x4e, 0x73] {
+    } else if script.as_bytes() == [0x51, 0x02, 0x4e, 0x73] {
         "p2a"
     } else if script.is_op_return() {
         "op_return"
@@ -265,6 +266,15 @@ impl Rows {
             ),
         ]
     }
+}
+
+/// ZSTD-compressed Parquet, shared by every file this tool writes.
+pub fn writer_properties() -> WriterProperties {
+    WriterProperties::builder()
+        .set_compression(Compression::ZSTD(
+            ZstdLevel::try_new(3).expect("valid level"),
+        ))
+        .build()
 }
 
 pub fn schemas() -> [SchemaRef; 4] {

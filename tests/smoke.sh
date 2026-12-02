@@ -5,6 +5,7 @@
 set -euo pipefail
 
 root=$(cd "$(dirname "$0")/.." && pwd)
+helper=debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0
 work=$(mktemp -d "${TMPDIR:-/tmp}/workbench-test.XXXXXX")
 export COMPOSE_PROJECT_NAME="workbench-test-$$"
 cleanup() {
@@ -13,7 +14,7 @@ cleanup() {
     if (( status != 0 )); then docker compose logs --tail 30 || true; fi
     docker compose down -t 30 -v >/dev/null 2>&1 || true
     # The services' files belong to their own users: remove them from a container.
-    docker run --rm -v "$work:/w" debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0 rm -rf /w/storage >/dev/null 2>&1 || true
+    docker run --rm -v "$work:/w" "$helper" rm -rf /w/storage >/dev/null 2>&1 || true
     rm -rf "$work"
     exit "$status"
 }
@@ -118,8 +119,8 @@ wait_for 180 "Parquet export after the reorganization" exported_to "$new_tip"
 
 docker compose stop mempool-events >/dev/null  # writes its last events
 
-# Transactions per block, as the node sees them, to compare with the export.
-node_txs=$(for h in $(seq 0 "$new_tip"); do cli getblock "$(cli getblockhash "$h")" | python3 -c 'import json,sys; print(len(json.load(sys.stdin)["tx"]))'; done | paste -sd+ - | bc)
+# Every transaction in the chain, as the node counts them.
+node_txs=$(cli getchaintxstats | python3 -c 'import json, sys; print(json.load(sys.stdin)["txcount"])')
 
 python3 - "$new_tip" "$node_txs" <<'PY'
 import sys
@@ -150,7 +151,6 @@ if docker compose logs bitcoin | grep "not allowed to call method"; then exit 1;
 ./workbench status
 ./workbench backup
 tar -tzf backups/*.tar.gz | grep -q notebooks.tar
-helper=debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0
 docker run --rm -v "$work/storage:/s" "$helper" test -s /s/bitcoin/regtest/blocks/blk00000.dat  # chain in the chosen storage
 
 # Storage can't move while data is in it.

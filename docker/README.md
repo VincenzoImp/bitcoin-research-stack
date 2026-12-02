@@ -1,8 +1,8 @@
 # Bitcoin Workbench
 
-Your own Bitcoin node as a research lab: a private explorer, the whole blockchain as SQL tables, and a record of every mempool event.
+**Your own Bitcoin node, set up as a research lab:** a private explorer and wallet server, the whole blockchain as SQL tables, and a record of the mempool. Source and documentation: [github.com/VincenzoImp/bitcoin-workbench](https://github.com/VincenzoImp/bitcoin-workbench).
 
-These are the images of [Bitcoin Workbench](https://github.com/VincenzoImp/bitcoin-workbench). You don't run them by hand: the `workbench` command picks the right ones.
+The `workbench` command picks the right images; the `parquet` one also works on its own.
 
 ```sh
 git clone https://github.com/VincenzoImp/bitcoin-workbench.git
@@ -13,15 +13,13 @@ cd bitcoin-workbench
 
 ## Tags
 
-One tag per component and version, each for `linux/amd64` and `linux/arm64`. A published tag never changes.
+One tag per component and version, for `linux/amd64` and `linux/arm64`. A published tag never changes.
 
 | Tag | Contents |
 |---|---|
-| `bitcoin-<version>` | Bitcoin Core, built from the official release and accepted only if at least 5 builders in [guix.sigs](https://github.com/bitcoin-core/guix.sigs) signed it. An unofficial build. |
-| `parquet-<version>` | [bitcoin-parquet](https://github.com/VincenzoImp/bitcoin-workbench/tree/main/exporter): exports the blockchain and mempool events to Parquet |
+| `bitcoin-<version>` | Bitcoin Core's official release binaries, used only if at least 5 builders in [guix.sigs](https://github.com/bitcoin-core/guix.sigs) signed them. Not an official image. |
+| `parquet-<version>` | `bitcoin-parquet`: exports the blockchain and mempool events to Parquet. Also works on its own with any Bitcoin Core 30+ that has `rest=1`. |
 | `notebook-<version>` | JupyterLab with DuckDB and example notebooks |
 | `tor-<version>` | Tor from Debian's package, for the node's privacy and onion services |
 
-The same images are on `ghcr.io/vincenzoimp/bitcoin-workbench`, with build provenance attestations.
-
-MIT licensed. The components keep their own licenses.
+Mirrored on `ghcr.io/vincenzoimp/bitcoin-workbench`, with build provenance attestations. MIT licensed; the components keep their own licenses.

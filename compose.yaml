@@ -46,8 +46,8 @@ services:
       - fulcrum:/data
       - ./local/fulcrum.conf:/config/fulcrum.conf:ro
     ports:
-      - "${BIND:-127.0.0.1}:${WALLET_TCP_PORT:-50001}:50001"  # Electrum TCP, for wallets
-      - "${BIND:-127.0.0.1}:${WALLET_SSL_PORT:-50002}:50002"  # Electrum SSL, self-signed
+      - "${BIND:-127.0.0.1}:${WALLET_TCP_PORT:-50001}:50001"
+      - "${BIND:-127.0.0.1}:${WALLET_SSL_PORT:-50002}:50002"  # SSL with a self-signed certificate
     networks: [node]
     mem_limit: 4g
     stop_grace_period: 10m  # Fulcrum must close its database cleanly
@@ -134,7 +134,7 @@ services:
     <<: [*service, *read-only]
     profiles: [data]
     build: {context: exporter}
-    image: docker.io/vincenzoimp/bitcoin-workbench:parquet-0.1.0
+    image: docker.io/vincenzoimp/bitcoin-workbench:parquet-0.1.1
     command: [sync, --follow]
     user: "${HOST_UID:-1000}:${HOST_GID:-1000}"
     environment:
@@ -151,7 +151,7 @@ services:
     <<: [*service, *read-only]
     profiles: [mempool-events]
     build: {context: exporter}
-    image: docker.io/vincenzoimp/bitcoin-workbench:parquet-0.1.0
+    image: docker.io/vincenzoimp/bitcoin-workbench:parquet-0.1.1
     command: [mempool]
     user: "${HOST_UID:-1000}:${HOST_GID:-1000}"
     environment:
@@ -172,7 +172,7 @@ services:
     <<: *service
     profiles: [notebook]
     build: {context: ., dockerfile: images/notebook.Dockerfile}
-    image: docker.io/vincenzoimp/bitcoin-workbench:notebook-0.1.0
+    image: docker.io/vincenzoimp/bitcoin-workbench:notebook-0.1.1
     environment:
       JUPYTER_TOKEN: "${JUPYTER_TOKEN:-}"
     volumes:
