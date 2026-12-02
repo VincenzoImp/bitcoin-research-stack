@@ -153,7 +153,7 @@ Everything here is open source. This repository's code is [MIT](LICENSE). The co
 | [Grafana](https://grafana.com/oss/grafana/) | AGPL-3.0 |
 | [bitcoin-prometheus-exporter](https://github.com/jvstein/bitcoin-prometheus-exporter) | BSD-3-Clause |
 
-This project's images are on Docker Hub ([`vincenzoimp/workbench-bitcoin`](https://hub.docker.com/r/vincenzoimp/workbench-bitcoin), [`bitcoin-parquet`](https://hub.docker.com/r/vincenzoimp/bitcoin-parquet), [`workbench-notebook`](https://hub.docker.com/r/vincenzoimp/workbench-notebook), [`workbench-tor`](https://hub.docker.com/r/vincenzoimp/workbench-tor)), mirrored on `ghcr.io/vincenzoimp/bitcoin-workbench`. `workbench-bitcoin` is an unofficial build of Bitcoin Core, verified as described above.
+This project's images are in one repository, [`vincenzoimp/bitcoin-workbench`](https://hub.docker.com/r/vincenzoimp/bitcoin-workbench) on Docker Hub, with one tag per component (`bitcoin-32.1`, `parquet-0.1.0`, `notebook-0.1.0`, `tor-0.4.9.15`), mirrored on `ghcr.io/vincenzoimp/bitcoin-workbench`. The `bitcoin` image is an unofficial build of Bitcoin Core, verified as described above.
 
 ## Works with
 
