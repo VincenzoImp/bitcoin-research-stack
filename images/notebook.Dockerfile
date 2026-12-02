@@ -5,6 +5,6 @@ RUN pip install --no-cache-dir -r /tmp/requirements.txt \
 # New examples are copied to work/examples at start; existing files, and your edits, are kept.
 COPY notebooks /opt/examples
 USER root
-RUN printf '%s\n' 'mkdir -p "$HOME/work/examples" && cp -rn /opt/examples/. "$HOME/work/examples/"' \
+RUN printf '%s\n' 'mkdir -p "$HOME/work/examples" && cp -r --update=none /opt/examples/. "$HOME/work/examples/"' \
     > /usr/local/bin/before-notebook.d/50-examples.sh
 USER ${NB_UID}

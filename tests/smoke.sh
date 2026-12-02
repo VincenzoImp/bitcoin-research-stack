@@ -177,7 +177,7 @@ if ./workbench set storage docker; then echo "storage changed while in use"; exi
 ./workbench set use research
 ./workbench up
 if docker compose ps --services --status running | grep -q grafana; then echo "grafana still running"; exit 1; fi
-# Privacy and access over Tor: the node keeps only onion networks, and the
+# Privacy and access over Tor: the node keeps only Tor and I2P, and the
 # explorer and the wallet port answer at their onion addresses.
 ./workbench set privacy tor
 ./workbench set access onion

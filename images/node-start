@@ -1,13 +1,12 @@
 #!/bin/sh
 # Starts bitcoind. With privacy tor, the first sync runs over the open network,
 # which is much faster; when it ends, the node restarts with the privacy
-# settings, and a marker in the data folder keeps them on for good.
+# settings. A marker in the data folder records that the first sync is done,
+# so privacy applies from the start on every later run.
 set -eu
 set -- -datadir=/data -conf=/config/bitcoin.conf "$@"
-marker=/data/.privacy-on
-if [ -z "${PRIVACY_ARGS:-}" ]; then
-    rm -f "$marker"
-elif [ "${PRIVACY_AFTER_SYNC:-0}" = 1 ] && [ ! -e "$marker" ]; then
+marker=/data/.first-sync-done
+if [ -n "${PRIVACY_ARGS:-}" ] && [ "${PRIVACY_AFTER_SYNC:-0}" = 1 ] && [ ! -e "$marker" ]; then
     bitcoind "$@" &
     node=$!
     trap 'kill -TERM $node; wait $node; exit 0' TERM INT
@@ -20,8 +19,8 @@ elif [ "${PRIVACY_AFTER_SYNC:-0}" = 1 ] && [ ! -e "$marker" ]; then
     touch "$marker"
     kill -TERM "$node"
     wait "$node" || true
-else
-    touch "$marker"
+    # Don't run a -reindex a second time.
+    for arg; do shift; case "$arg" in -reindex*) ;; *) set -- "$@" "$arg" ;; esac; done
 fi
 # shellcheck disable=SC2086  # PRIVACY_ARGS holds several arguments
 exec bitcoind "$@" ${PRIVACY_ARGS:-}

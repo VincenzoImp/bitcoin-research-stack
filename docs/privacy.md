@@ -12,6 +12,7 @@ The node connects only to peers on Tor and [I2P](https://geti2p.net), accepts no
 - Once on, privacy stays on, also while the node catches up after the machine was off.
 - `privacy tor-always` uses Tor and I2P from the very first block. The first sync then takes much longer.
 - `status` shows the onion and I2P peers, and warns if the node reaches anything else.
+- Your internet provider can still see that this machine uses Tor and I2P, not what it does there.
 
 ## Remote access
 

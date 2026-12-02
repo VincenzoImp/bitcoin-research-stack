@@ -208,7 +208,7 @@ services:
     command: [--sam.enabled=true, --sam.address=127.0.0.1, --sam.port=7656, --notransit,
               --http.enabled=false, --httpproxy.enabled=false, --socksproxy.enabled=false,
               --bob.enabled=false, --i2cp.enabled=false, --i2pcontrol.enabled=false,
-              --upnp.enabled=false]
+              --upnp.enabled=false, "--reseed.proxy=socks://127.0.0.1:9050"]  # first peers via Tor
     network_mode: service:bitcoin  # the node reaches its SAM bridge at 127.0.0.1:7656
     volumes:
       - i2p:/home/i2pd/data

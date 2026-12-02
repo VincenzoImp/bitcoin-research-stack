@@ -26,9 +26,9 @@ WHERE o.height <= H AND o.script_type <> 'op_return'
 GROUP BY 1;
 ```
 
-To also export the witness items of every input, as a `witnesses` table, add `DATA_WITNESS=true` to `.env` and run `./workbench up`. It costs about 200 GB on mainnet and applies to blocks exported from then on.
+To also export the witness items of every input, as a `witnesses` table, add `DATA_WITNESS=true` to `.env` and run `./workbench up`. It costs about 200 GB on mainnet and applies to blocks exported from then on; for the whole chain, delete `data/chain` and the export starts over.
 
-`./workbench snapshot [HEIGHT]` writes the UTXO set at a height to `data/utxo/HEIGHT.parquet`, with the same columns as `outputs`. Like Bitcoin Core, it leaves out the genesis output and unspendable scripts, so its count and total match `gettxoutsetinfo` (on mainnet, except for the two duplicate coinbase transactions of 2010).
+`./workbench snapshot [HEIGHT]` writes the UTXO set at a height to `data/utxo/HEIGHT.parquet`, with the same columns as `outputs`. Like Bitcoin Core, it leaves out the genesis output and unspendable scripts, so its count and total match `gettxoutsetinfo`.
 
 How the export works:
 

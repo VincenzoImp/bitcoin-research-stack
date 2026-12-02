@@ -81,7 +81,7 @@ ONION_SERVICES = {
 # Node settings for privacy tor and tor-always. Tor and I2P share the node's network.
 PRIVACY_ARGS = " ".join([
     "-proxy=127.0.0.1:9050",  # every connection through Tor
-    "-i2psam=127.0.0.1:7656",  # and I2P peers through I2P
+    "-i2psam=127.0.0.1:7656", "-i2pacceptincoming=0",  # and I2P peers through I2P
     "-onlynet=onion", "-onlynet=i2p",  # this machine's IP never reaches a peer
     "-dns=0", "-dnsseed=0",  # no DNS lookups; peers come from the saved list and Tor
     "-listen=0",  # no inbound connections
@@ -121,6 +121,7 @@ def main() -> None:
     snap.add_argument("height", type=int, nargs="?", help="default: the last exported block")
     restore_cmd = commands.add_parser("restore", help="set up again from a backup archive")
     restore_cmd.add_argument("archive", type=Path)
+    restore_cmd.add_argument("--storage", help="a folder for the data, if the old one isn't here")
     args = parser.parse_args()
     use_env_for_compose()
     try:
@@ -133,7 +134,7 @@ def main() -> None:
             "down": lambda: compose("down"),
             "backup": backup,
             "update": update,
-            "restore": lambda: restore(args.archive),
+            "restore": lambda: restore(args.archive, args.storage),
             "snapshot": lambda: snapshot(args.height),
         }[args.command]()
     except (RuntimeError, subprocess.CalledProcessError) as error:
@@ -253,13 +254,19 @@ def prepare_storage(env: dict) -> None:
     set_env("COMPOSE_FILE", ":".join(files))
 
 
+FULCRUM_MANAGED = "# ./workbench sets db_mem from the machine's memory; delete this line to set your own"
+
+
 def size_fulcrum(memory_gb: float) -> None:
     """Fulcrum's database cache, and its container limit, from the machine's memory."""
     db_mem, limit = (1024, "3g") if memory_gb < 12 else (2048, "4g") if memory_gb < 24 else (4096, "7g")
-    path = LOCAL / "fulcrum.conf"
-    lines = [line for line in path.read_text().splitlines() if not line.startswith("db_mem")]
-    path.write_text("\n".join([*lines, f"db_mem = {db_mem}"]) + "\n")
     set_env("FULCRUM_MEM_LIMIT", limit)
+    path = LOCAL / "fulcrum.conf"
+    lines = path.read_text().splitlines()
+    if any(line.startswith("db_mem") for line in lines) and FULCRUM_MANAGED not in lines:
+        return  # set by you
+    lines = [line for line in lines if line != FULCRUM_MANAGED and not line.startswith("db_mem")]
+    path.write_text("\n".join([*lines, FULCRUM_MANAGED, f"db_mem = {db_mem}"]) + "\n")
 
 
 def write_torrc(modules: list) -> None:
@@ -284,14 +291,18 @@ def apply_privacy(env: dict) -> None:
     private = env.get("PRIVACY") in ("tor", "tor-always")
     set_env("PRIVACY_ARGS", PRIVACY_ARGS if private else "")
     set_env("PRIVACY_AFTER_SYNC", "1" if env.get("PRIVACY") == "tor" else "0")
+    info, _ = rpc("getblockchaininfo")
+    synced = info is not None and not info["initialblockdownload"]
     path = LOCAL / "bitcoin.conf"
     text = path.read_text()
-    if OLD_PRIVACY_BLOCK in text:  # from v0.1: move to the new way without a moment on clearnet
+    if synced or OLD_PRIVACY_BLOCK in text:
+        # The first sync is over: privacy applies from the start, without a moment on clearnet.
+        subprocess.run([*COMPOSE, "run", "--rm", "--no-deps", "--entrypoint", "touch", "bitcoin",
+                        "/data/.first-sync-done"], cwd=ROOT, capture_output=True, check=True)
+    if OLD_PRIVACY_BLOCK in text:  # v0.1 wrote the Tor settings in bitcoin.conf
         start = text.index(OLD_PRIVACY_BLOCK)
         end = text.index("# end of privacy tor") + len("# end of privacy tor") + 1
         path.write_text(text[:start] + text[end:])
-        subprocess.run([*COMPOSE, "run", "--rm", "--no-deps", "--entrypoint", "touch", "bitcoin",
-                        "/data/.privacy-on"], cwd=ROOT, capture_output=True)
 
 
 def onion_client_keys() -> dict:
@@ -385,11 +396,14 @@ def complete_config() -> None:
     if updated != conf:
         conf_path.write_text(updated)
     # A changed file changes these labels in compose.yaml, so `up` restarts the service.
-    for name, file in (("bitcoin", "bitcoin.conf"), ("fulcrum", "fulcrum.conf"), ("tor", "torrc"),
-                       ("onion", "onion-torrc")):
-        if (LOCAL / file).exists():
-            digest = hashlib.sha256((LOCAL / file).read_bytes()).hexdigest()[:16]
-            set_env(f"{name.upper()}_CONF_HASH", digest)
+    for name, files in (("bitcoin", ["bitcoin.conf"]), ("fulcrum", ["fulcrum.conf"]), ("tor", ["torrc"]),
+                        ("onion", ["onion-torrc", *sorted(f"onion-clients/{f.name}" for f in
+                                                          (LOCAL / "onion-clients").glob("*.auth"))])):
+        digest = hashlib.sha256()
+        for file in files:
+            if (LOCAL / file).exists():
+                digest.update((LOCAL / file).read_bytes())
+        set_env(f"{name.upper()}_CONF_HASH", digest.hexdigest()[:16])
 
 
 def bitcoin_conf(chain: str) -> str:
@@ -486,10 +500,10 @@ def start(modules: list) -> None:
     write_torrc(modules if "onion" in tor else [])
     onion_client_keys()
     apply_privacy(env)
+    size_fulcrum(docker_memory_gb())
     complete_config()  # again: records the hashes of the files just written
     env = read_env()
     memory = docker_memory_gb()
-    size_fulcrum(memory)
     need_memory = NODE["memory"] + sum(MODULES[m]["memory"] for m in modules)
     if memory < need_memory:
         print(f"Warning: Docker has {memory:.0f} GB of memory; these modules need about {need_memory:g} GB.")
@@ -529,7 +543,7 @@ def status(as_json: bool = False) -> None:
         print(json.dumps(data, indent=2))
         return
     print("\n".join(lines))
-    if data["node"]["state"] == "not running":
+    if "disk_gb" not in data:  # the node isn't answering yet
         return
     print("\nDisk use:")
     for name, size in data["disk_gb"].items():
@@ -567,7 +581,7 @@ def collect_status(env: dict):
         data["privacy"] = {"on": on, "reachable": reachable, "peers": count}
         if on:
             lines.append(f"Privacy: Tor and I2P, {count['onion']} onion and {count['i2p']} I2P peers.")
-        elif syncing and env.get("PRIVACY") == "tor":
+        elif env.get("PRIVACY") == "tor" and not first_sync_done():
             lines.append("Privacy: the first sync runs over the open network; "
                          "the node switches to Tor and I2P by itself when it ends.")
         else:
@@ -654,7 +668,7 @@ def backup() -> None:
 
 
 SNAPSHOT_SQL = """
-SET memory_limit = '{memory}GB';
+SET memory_limit = '3GB';  -- within the notebook container's 4 GB; the rest spills to disk
 SET temp_directory = '/data/utxo/.tmp';
 COPY (
     SELECT o.*
@@ -665,6 +679,8 @@ COPY (
     -- Like Bitcoin Core: no genesis output, no provably unspendable scripts.
     WHERE o.height BETWEEN 1 AND {height} AND o.script_type <> 'op_return'
       AND octet_length(o.script_pubkey) <= 10000
+    -- Two coinbase transactions of 2010 repeat earlier txids (BIP 30): keep the later one.
+    QUALIFY row_number() OVER (PARTITION BY o.txid, o.vout ORDER BY o.height DESC) = 1
 ) TO '/data/utxo/{height}.parquet' (FORMAT parquet, COMPRESSION zstd);
 SELECT count(*), sum(value) FROM '/data/utxo/{height}.parquet';
 """
@@ -682,7 +698,7 @@ def snapshot(height) -> None:
     if not 0 < height <= exported:
         raise RuntimeError(f"Choose a height from 1 to {exported}, the last exported block.")
     (data / "utxo").mkdir(exist_ok=True)
-    sql = SNAPSHOT_SQL.format(height=height, memory=max(1, int(docker_memory_gb() / 2)))
+    sql = SNAPSHOT_SQL.format(height=height)
     out = subprocess.run(
         [*COMPOSE, "--profile", "notebook", "run", "--rm", "--no-deps", "-T",
          "--user", f"{env['HOST_UID']}:{env['HOST_GID']}", "-v", f"{data}:/data",
@@ -698,33 +714,48 @@ def snapshot(height) -> None:
           f"in {data / 'utxo' / f'{height}.parquet'}.")
 
 
-def restore(archive: Path) -> None:
+def restore(archive: Path, storage) -> None:
     """Restore the configuration, then start and put back the databases, notebooks and onion keys."""
     if ENV.exists() or LOCAL.exists():
         raise RuntimeError("This folder is already set up. Restore into a fresh copy of the repository.")
     check_docker()
     with tarfile.open(archive) as tar:
         names = tar.getnames()
+        old = dict(line.split("=", 1) for line in tar.extractfile(".env").read().decode().splitlines()
+                   if "=" in line)
+        storage = check_choice("storage", storage or old.get("STORAGE", "docker"))
         safe = {"filter": "data"} if hasattr(tarfile, "data_filter") else {}  # Python 3.12+
         tar.extractall(ROOT, members=[m for m in tar.getmembers()
                                       if m.name == ".env" or m.name.startswith("local")], **safe)
         parts = {name: tar.extractfile(name).read() for name in names
                  if name in ("mempool.sql", "notebooks.tar", "onion-keys.tar")}
-    start([])
-    if "onion-keys.tar" in parts:  # the same onion addresses as before
-        compose("stop", "onion")
-        subprocess.run([*COMPOSE, "run", "--rm", "--no-deps", "-T", "--entrypoint", "tar", "onion",
-                        "-C", "/var/lib/tor", "-xf", "-"], cwd=ROOT, input=parts["onion-keys.tar"], check=True)
-        compose("start", "onion")
-    if "mempool.sql" in parts:
-        until_healthy("mempool-db")
-        subprocess.run([*COMPOSE, "exec", "-T", "mempool-db", "sh", "-c",
-                        'mariadb -u mempool -p"$MARIADB_PASSWORD" mempool'],
-                       cwd=ROOT, input=parts["mempool.sql"], check=True)
-    if "notebooks.tar" in parts:
-        until_healthy("notebook")
-        subprocess.run([*COMPOSE, "exec", "-T", "notebook", "tar", "-C", "work", "-xf", "-"],
-                       cwd=ROOT, input=parts["notebooks.tar"], check=True)
+    try:
+        # This machine's user and storage, not the old one's.
+        set_env("STORAGE", storage)
+        set_env("HOST_UID", str(int(os.environ.get("SUDO_UID", os.getuid()) or 1000)))
+        set_env("HOST_GID", str(int(os.environ.get("SUDO_GID", os.getgid()) or 1000)))
+        env = read_env()
+        if "onion-keys.tar" in parts and env.get("ACCESS") == "onion":
+            # Into the volume before Tor first starts, so it never publishes new addresses.
+            prepare_storage(env)
+            subprocess.run([*COMPOSE, "--profile", "onion", "run", "--rm", "--no-deps", "-T",
+                            "--entrypoint", "tar", "onion", "-C", "/var/lib/tor", "-xf", "-"],
+                           cwd=ROOT, input=parts["onion-keys.tar"], check=True, capture_output=True)
+        start([])
+        if "mempool.sql" in parts:
+            until_healthy("mempool-db")
+            compose("stop", "mempool-api")
+            subprocess.run([*COMPOSE, "exec", "-T", "mempool-db", "sh", "-c",
+                            'mariadb -u mempool -p"$MARIADB_PASSWORD" mempool'],
+                           cwd=ROOT, input=parts["mempool.sql"], check=True)
+            compose("start", "mempool-api")
+        if "notebooks.tar" in parts:
+            until_healthy("notebook")
+            subprocess.run([*COMPOSE, "exec", "-T", "notebook", "tar", "-C", "work", "-xf", "-"],
+                           cwd=ROOT, input=parts["notebooks.tar"], check=True)
+    except (RuntimeError, subprocess.CalledProcessError):
+        print("Restore stopped. To try again: ./workbench down, then delete .env and local/.")
+        raise
     print(f"Restored from {archive}. ./workbench status shows the progress.")
 
 
@@ -773,6 +804,12 @@ def rpc(method: str):
         return json.loads(result.stdout), None
     message = re.search(r"error message:\s*(.+)", result.stderr)  # e.g. "Loading block index…"
     return None, message.group(1).strip() if message else None
+
+
+def first_sync_done() -> bool:
+    """node-start's marker: once set, privacy tor applies from the node's start."""
+    return subprocess.run([*COMPOSE, "exec", "-T", "bitcoin", "test", "-e", "/data/.first-sync-done"],
+                          cwd=ROOT, capture_output=True).returncode == 0
 
 
 def fulcrum_state():
