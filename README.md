@@ -24,8 +24,8 @@ It needs Linux with [Docker Engine](https://docs.docker.com/engine/install/) and
 | `network` | `mainnet`, `signet`, `testnet4`, `regtest` | `mainnet` |
 | `use` | `personal`: node and explorer. `research`: also data, mempool-events, notebook. `full`: also monitoring. | `personal` |
 | `privacy` | `standard` | `standard` |
-| `access` | `local`: this machine only. `lan`: also the home network and VPNs such as Tailscale. | `local` |
-| `storage` | `docker`, or a folder such as `/mnt/bitcoin` for the chain, indexes and data | `docker` |
+| `access` | `local`: this machine only. `lan`: every network of this machine. Or one of its addresses, such as its Tailscale address. | `local` |
+| `storage` | `docker`, or a folder such as `/mnt/bitcoin` for the chain, indexes and data. Fixed once data is in it. | `docker` |
 
 `./workbench up explorer data` runs a custom set of modules instead.
 
@@ -57,7 +57,7 @@ To try it first, choose `signet`: a test network of about 30 GB, synced in about
 
 The explorer is on port 8080: `./workbench status` prints the address. Wallets such as [Sparrow](https://sparrowwallet.com) or Electrum connect to port 50001 (TCP) or 50002 (SSL, self-signed). Fulcrum also serves addresses with very long histories.
 
-With `access local`, everything listens on this machine only; use an SSH tunnel to reach it. With `access lan`, other devices on the home network or on your [Tailscale](https://tailscale.com) network can connect. Docker's published ports bypass host firewalls such as UFW, so use `lan` only on a trusted network. RPC and the databases are never published.
+With `access local`, everything listens on this machine only; use an SSH tunnel to reach it. With `access lan`, other devices on your networks can connect. Setting `access` to the machine's [Tailscale](https://tailscale.com) address serves your tailnet only, encrypted. The notebook runs code and its token travels unencrypted over plain HTTP: prefer the Tailscale address to `lan`. Docker's published ports bypass host firewalls such as UFW, so never use `lan` on a machine with a public IP. RPC and the databases are never published.
 
 ### The blockchain in SQL
 

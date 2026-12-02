@@ -152,6 +152,9 @@ tar -tzf backups/*.tar.gz | grep -q notebooks.tar
 helper=debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0
 docker run --rm -v "$work/storage:/s" "$helper" test -s /s/bitcoin/regtest/blocks/blk00000.dat  # chain in the chosen storage
 
+# Storage can't move while data is in it.
+if ./workbench set storage docker; then echo "storage changed while in use"; exit 1; fi
+
 # Change of use: research has no monitoring.
 ./workbench set use research
 ./workbench up
