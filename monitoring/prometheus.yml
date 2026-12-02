@@ -1,0 +1,6 @@
+global:
+  scrape_interval: 15s
+scrape_configs:
+  - job_name: bitcoin
+    static_configs:
+      - targets: [bitcoin-exporter:9332]

@@ -1,0 +1,244 @@
+# Use ./workbench rather than docker compose directly: it writes .env and local/,
+# picks the modules (COMPOSE_PROFILES) and sizes the node's cache.
+# Local changes go in compose.override.yaml, which Compose reads automatically.
+name: bitcoin-workbench
+
+x-read-only: &read-only
+  read_only: true
+  tmpfs: [/tmp]
+
+x-service: &service
+  restart: unless-stopped
+  init: true
+  cap_drop: [ALL]
+  security_opt: [no-new-privileges:true]
+  logging:
+    driver: local
+    options: {max-size: 10m, max-file: "3"}
+
+services:
+  bitcoin:
+    <<: [*service, *read-only]
+    build: {context: images, dockerfile: bitcoin.Dockerfile}
+    image: ghcr.io/vincenzoimp/bitcoin-workbench/bitcoin:32.1
+    command: [-conf=/config/bitcoin.conf, "-dbcache=${BITCOIN_DBCACHE_MB:-450}"]
+    labels: {conf-hash: "${BITCOIN_CONF_HASH:-}"}  # changes with bitcoin.conf: restarts the node
+    volumes:
+      - bitcoin:/data
+      - ./local/bitcoin.conf:/config/bitcoin.conf:ro
+    networks: [node]
+    stop_grace_period: 10m  # flushing a large cache to disk takes time
+    healthcheck:
+      test: [CMD, bitcoin-cli, -datadir=/data, -conf=/config/bitcoin.conf, getblockcount]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 30m  # loading the block index can take long on slow disks
+
+  fulcrum:
+    <<: *service
+    profiles: [explorer]
+    image: cculianu/fulcrum:v2.1.4@sha256:3de5dc10d6fd331a61adf54bc238bc01d1fc9618f2f763e2454e21b4e6d888b1
+    command: [Fulcrum, /config/fulcrum.conf]
+    labels: {conf-hash: "${FULCRUM_CONF_HASH:-}"}
+    cap_add: [DAC_READ_SEARCH]  # runs as root; reads fulcrum.conf, which belongs to your user
+    volumes:
+      - fulcrum:/data
+      - ./local/fulcrum.conf:/config/fulcrum.conf:ro
+    ports:
+      - "${WALLET_BIND:-127.0.0.1}:${WALLET_TCP_PORT:-50001}:50001"  # Electrum TCP, for wallets
+      - "${WALLET_BIND:-127.0.0.1}:${WALLET_SSL_PORT:-50002}:50002"  # Electrum SSL, self-signed
+    networks: [node]
+    mem_limit: 4g
+    stop_grace_period: 10m  # Fulcrum must close its database cleanly
+    depends_on:
+      bitcoin: {condition: service_healthy}
+
+  mempool-db:
+    <<: *service
+    profiles: [explorer]
+    image: mariadb:11.4@sha256:221c31c85c2243416cd7067326bc803694243bcf1d1edd3e655bee3e3124a476
+    user: "999:999"
+    environment:
+      MARIADB_DATABASE: mempool
+      MARIADB_USER: mempool
+      MARIADB_PASSWORD: "${MEMPOOL_DB_PASSWORD:-}"
+      MARIADB_RANDOM_ROOT_PASSWORD: "yes"
+    volumes:
+      - mempool-db:/var/lib/mysql
+    networks: [database]
+    mem_limit: 1g
+    stop_grace_period: 2m
+    healthcheck:
+      test: [CMD, healthcheck.sh, --connect, --innodb_initialized]
+      interval: 10s
+      timeout: 5s
+      retries: 15
+
+  mempool-api:
+    <<: *service
+    profiles: [explorer]
+    image: mempool/backend:v3.3.2@sha256:c358a20591285f77fb11e6f2502441e6b15bc7dd8282433e09bfd948b8ab0aa8
+    environment:
+      MEMPOOL_NETWORK: "${MEMPOOL_NETWORK:-mainnet}"
+      MEMPOOL_BACKEND: electrum
+      MEMPOOL_CACHE_ENABLED: "false"  # the mempool is rebuilt from the node on restart
+      MEMPOOL_AUTOMATIC_POOLS_UPDATE: "false"  # no requests to GitHub
+      MEMPOOL_PRICE_UPDATES_PER_HOUR: "0"  # no requests to price services
+      CORE_RPC_HOST: bitcoin
+      CORE_RPC_PORT: "8332"
+      CORE_RPC_USERNAME: mempool
+      CORE_RPC_PASSWORD: "${MEMPOOL_RPC_PASSWORD:-}"
+      ELECTRUM_HOST: fulcrum
+      ELECTRUM_PORT: "50001"
+      ELECTRUM_TLS_ENABLED: "false"
+      DATABASE_ENABLED: "true"
+      DATABASE_HOST: mempool-db
+      DATABASE_DATABASE: mempool
+      DATABASE_USERNAME: mempool
+      DATABASE_PASSWORD: "${MEMPOOL_DB_PASSWORD:-}"
+      STATISTICS_ENABLED: "true"
+    networks: [node, database, web]
+    mem_limit: 2g
+    depends_on:
+      bitcoin: {condition: service_healthy}
+      fulcrum: {condition: service_started}
+      mempool-db: {condition: service_healthy}
+    healthcheck:
+      test: [CMD, curl, -fsS, "http://127.0.0.1:8999/api/v1/backend-info"]
+      interval: 15s
+      timeout: 5s
+      retries: 20
+
+  mempool-web:
+    <<: *service
+    profiles: [explorer]
+    image: mempool/frontend:v3.3.2@sha256:83c5d1e20cd4fad358584f5921ca547d69ab80162d0e2f3138c2d142a91dbadd
+    environment:
+      FRONTEND_HTTP_PORT: "8080"
+      BACKEND_MAINNET_HTTP_HOST: mempool-api
+      MAINNET_ENABLED: "${MEMPOOL_MAINNET_ENABLED:-true}"
+      SIGNET_ENABLED: "${MEMPOOL_SIGNET_ENABLED:-false}"
+      TESTNET4_ENABLED: "${MEMPOOL_TESTNET4_ENABLED:-false}"
+      REGTEST_ENABLED: "${MEMPOOL_REGTEST_ENABLED:-false}"
+    ports:
+      - "${EXPLORER_BIND:-127.0.0.1}:${EXPLORER_PORT:-8080}:8080"
+    networks: [web]
+    mem_limit: 256m
+    depends_on:
+      mempool-api: {condition: service_healthy}
+
+  data:
+    <<: [*service, *read-only]
+    profiles: [data]
+    build: {context: exporter}
+    image: ghcr.io/vincenzoimp/bitcoin-workbench/bitcoin-parquet:1.0.0
+    command: [sync, --follow]
+    user: "${HOST_UID:-1000}:${HOST_GID:-1000}"
+    environment:
+      BITCOIN_URL: http://bitcoin:8332
+      DATA_DIR: /data/chain
+    volumes:
+      - ./data:/data
+    networks: [node]
+    mem_limit: 4g
+    depends_on:
+      bitcoin: {condition: service_healthy}
+
+  mempool-events:
+    <<: [*service, *read-only]
+    profiles: [mempool-events]
+    build: {context: exporter}
+    image: ghcr.io/vincenzoimp/bitcoin-workbench/bitcoin-parquet:1.0.0
+    command: [mempool]
+    user: "${HOST_UID:-1000}:${HOST_GID:-1000}"
+    environment:
+      BITCOIN_URL: http://bitcoin:8332
+      DATA_DIR: /data/mempool
+      ZMQ_SEQUENCE: tcp://bitcoin:28333
+      RPC_USER: exporter
+      RPC_PASSWORD: "${EXPORTER_RPC_PASSWORD:-}"
+    volumes:
+      - ./data:/data
+    networks: [node]
+    mem_limit: 512m
+    stop_grace_period: 1m  # writes the last events on stop
+    depends_on:
+      bitcoin: {condition: service_healthy}
+
+  notebook:
+    <<: *service
+    profiles: [notebook]
+    build: {context: ., dockerfile: images/notebook.Dockerfile}
+    image: ghcr.io/vincenzoimp/bitcoin-workbench/notebook:1.0.0
+    environment:
+      JUPYTER_TOKEN: "${JUPYTER_TOKEN:-}"
+    volumes:
+      - ./data:/home/jovyan/data:ro
+      - notebooks:/home/jovyan/work
+    ports:
+      - "${NOTEBOOK_BIND:-127.0.0.1}:${NOTEBOOK_PORT:-8888}:8888"
+    networks: [web]
+    mem_limit: 4g
+
+  bitcoin-exporter:
+    <<: [*service, *read-only]
+    profiles: [monitoring]
+    image: jvstein/bitcoin-prometheus-exporter:v0.9.0@sha256:358132b6967554f4d30a43847bfc5fd941719eb257b2820cf8ebd16405733843
+    environment:
+      BITCOIN_RPC_HOST: bitcoin
+      BITCOIN_RPC_PORT: "8332"
+      BITCOIN_RPC_USER: monitoring
+      BITCOIN_RPC_PASSWORD: "${MONITORING_RPC_PASSWORD:-}"
+    networks: [node, monitoring]
+    mem_limit: 128m
+    depends_on:
+      bitcoin: {condition: service_healthy}
+
+  prometheus:
+    <<: [*service, *read-only]
+    profiles: [monitoring]
+    image: prom/prometheus:v3.16.0@sha256:e04987641b57704f408e31f6373ba4138ecf27cb4a165d24aabb6c38fddd0f06
+    command: [--config.file=/etc/prometheus/prometheus.yml, --storage.tsdb.path=/prometheus, --storage.tsdb.retention.time=1y]
+    volumes:
+      - ./monitoring/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - prometheus:/prometheus
+    networks: [monitoring]
+    mem_limit: 512m
+
+  grafana:
+    <<: *service
+    profiles: [monitoring]
+    image: grafana/grafana:13.3.2@sha256:81556409ba48b2b922e0adb69a2511337d8ba7578f11962eefa6149a2d815101
+    environment:
+      GF_SECURITY_ADMIN_PASSWORD: "${GRAFANA_PASSWORD:-}"
+      GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH: /etc/grafana/dashboards/bitcoin-node.json
+      GF_ANALYTICS_REPORTING_ENABLED: "false"
+      GF_ANALYTICS_CHECK_FOR_UPDATES: "false"
+      GF_ANALYTICS_CHECK_FOR_PLUGIN_UPDATES: "false"
+      GF_NEWS_NEWS_FEED_ENABLED: "false"
+    volumes:
+      - ./monitoring/datasources.yml:/etc/grafana/provisioning/datasources/datasources.yml:ro
+      - ./monitoring/dashboards.yml:/etc/grafana/provisioning/dashboards/dashboards.yml:ro
+      - ./monitoring/dashboards:/etc/grafana/dashboards:ro
+      - grafana:/var/lib/grafana
+    ports:
+      - "${GRAFANA_BIND:-127.0.0.1}:${GRAFANA_PORT:-3000}:3000"
+    networks: [monitoring, web]
+    mem_limit: 512m
+
+networks:
+  node:
+  database:
+    internal: true
+  monitoring:
+    internal: true
+  web:
+
+volumes:
+  bitcoin:
+  fulcrum:
+  mempool-db:
+  notebooks:
+  prometheus:
+  grafana:

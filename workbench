@@ -1,0 +1,421 @@
+#!/usr/bin/env python3
+"""Run a Bitcoin node with optional research modules.
+
+  ./workbench init [--network NETWORK]   write configuration and credentials
+  ./workbench up [MODULE ...]            start the node and the chosen modules
+  ./workbench status                     sync progress, addresses and disk use
+  ./workbench logs [SERVICE]             follow logs
+  ./workbench down                       stop everything (data is kept)
+  ./workbench backup                     archive configuration, databases and notebooks
+  ./workbench update                     get the latest version and restart
+"""
+
+import argparse
+import hashlib
+import hmac
+import json
+import os
+import re
+import secrets
+import subprocess
+import sys
+import tarfile
+from datetime import datetime
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent
+ENV = ROOT / ".env"
+LOCAL = ROOT / "local"
+DATA = ROOT / "data"
+NETWORKS = {  # name: (bitcoin.conf chain, mempool network)
+    "mainnet": ("main", "mainnet"),
+    "signet": ("signet", "signet"),
+    "testnet4": ("testnet4", "testnet4"),
+    "regtest": ("regtest", "regtest"),
+}
+# Typical memory (GB) and mainnet disk (GB) of the node and of each module.
+NODE = {"memory": 2, "disk": 1000}
+MODULES = {
+    "explorer": {"memory": 5, "disk": 250},
+    "data": {"memory": 2, "disk": 400},
+    "mempool-events": {"memory": 0.5, "disk": 20},
+    "notebook": {"memory": 2, "disk": 0},
+    "monitoring": {"memory": 1, "disk": 10},
+}
+# What each service may ask the node. Anything else is refused.
+RPC_USERS = {
+    "mempool": "decoderawtransaction,estimatesmartfee,getbestblockhash,getblock,"
+    "getblockchaininfo,getblockcount,getblockhash,getblockheader,getblockstats,getchaintips,"
+    "getdifficulty,getindexinfo,getmempoolancestors,getmempooldescendants,getmempoolentry,"
+    "getmempoolinfo,getmininginfo,getnetworkhashps,getnetworkinfo,getrawmempool,"
+    "getrawtransaction,gettxout,gettxoutsetinfo,sendrawtransaction,submitpackage,"
+    "testmempoolaccept,uptime,validateaddress",
+    "fulcrum": "estimatefee,estimatesmartfee,getblock,getblockchaininfo,getblockcount,"
+    "getblockhash,getblockheader,getblockstats,getmempoolinfo,getnetworkinfo,getrawmempool,"
+    "getrawtransaction,getzmqnotifications,help,sendrawtransaction,submitpackage,uptime,"
+    "validateaddress",
+    "exporter": "getmempoolentry,getrawmempool",
+    "monitoring": "estimatesmartfee,getblockchaininfo,getblockstats,getchaintips,getchaintxstats,"
+    "getmemoryinfo,getmempoolinfo,getnettotals,getnetworkhashps,getnetworkinfo,getrpcinfo,"
+    "listbanned,uptime",
+}
+SECRETS = {"MEMPOOL_DB_PASSWORD": 32, "JUPYTER_TOKEN": 24, "GRAFANA_PASSWORD": 12}  # name: bytes
+MIN_CACHE_MB, MAX_CACHE_MB = 450, 12000  # a cache larger than the chainstate doesn't help
+COMPOSE = ["docker", "compose"]
+
+
+def main() -> None:
+    sys.stdout.reconfigure(line_buffering=True)  # keep our lines in order with Docker's
+    os.umask(0o077)  # files written here hold passwords
+    parser = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+    )
+    commands = parser.add_subparsers(dest="command", required=True, metavar="COMMAND")
+    init = commands.add_parser("init", help="write configuration and credentials")
+    init.add_argument("--network", choices=NETWORKS, default="mainnet")
+    up = commands.add_parser("up", help="start the node and modules")
+    up.add_argument("modules", nargs="*", choices=list(MODULES), metavar="MODULE")
+    commands.add_parser("status", help="sync progress, addresses and disk use")
+    logs = commands.add_parser("logs", help="follow logs")
+    logs.add_argument("service", nargs="?")
+    commands.add_parser("down", help="stop everything; data is kept")
+    commands.add_parser("backup", help="archive configuration, databases and notebooks")
+    commands.add_parser("update", help="get the latest version and restart")
+    args = parser.parse_args()
+    try:
+        {
+            "init": lambda: init_config(args.network),
+            "up": lambda: start(args.modules),
+            "status": status,
+            "logs": lambda: compose("logs", "-f", "--tail", "50", *filter(None, [args.service])),
+            "down": lambda: compose("down"),
+            "backup": backup,
+            "update": update,
+        }[args.command]()
+    except (RuntimeError, subprocess.CalledProcessError) as error:
+        sys.exit(f"Error: {error}")
+    except KeyboardInterrupt:
+        sys.exit(130)
+
+
+# Configuration
+
+
+def init_config(network: str) -> None:
+    if ENV.exists() or LOCAL.exists():
+        raise RuntimeError("Already initialized. Keep .env and local/: they hold the credentials.")
+    check_docker()
+    chain, mempool_network = NETWORKS[network]
+    # The exporters write data/ as this user, so the files are yours. Under sudo, the caller.
+    uid = int(os.environ.get("SUDO_UID", os.getuid()) or 1000)
+    gid = int(os.environ.get("SUDO_GID", os.getgid()) or 1000)
+    DATA.mkdir(exist_ok=True)
+    DATA.chmod(0o755)  # the notebook reads it
+    if os.getuid() == 0:
+        os.chown(DATA, uid, gid)
+    LOCAL.mkdir()
+    fulcrum_password = secrets.token_hex(32)
+    write(
+        ENV,
+        f"NETWORK={network}\n"
+        f"MEMPOOL_NETWORK={mempool_network}\n"
+        + "".join(
+            f"MEMPOOL_{name.upper()}_ENABLED={str(name == mempool_network).lower()}\n"
+            for name in ("mainnet", "signet", "testnet4", "regtest")
+        )
+        + f"FULCRUM_RPC_PASSWORD={fulcrum_password}\n"
+        f"HOST_UID={uid}\nHOST_GID={gid}\n"
+        "COMPOSE_PROFILES=\n",
+    )
+    write(LOCAL / "bitcoin.conf", bitcoin_conf(chain))
+    (LOCAL / "bitcoin.conf").chmod(0o644)  # only password hashes; the node's user must read it
+    write(LOCAL / "fulcrum.conf", fulcrum_conf(fulcrum_password))
+    complete_config()
+    print(f"Configured for {network}. Next: ./workbench up [{' '.join(MODULES)}]")
+
+
+def complete_config() -> None:
+    """Add the secrets and RPC logins that newer modules need, keeping everything else."""
+    env = read_env()
+    for key, size in SECRETS.items():
+        if not env.get(key):
+            set_env(key, secrets.token_hex(size))
+    conf_path = LOCAL / "bitcoin.conf"
+    conf = conf_path.read_text()
+    lines = conf.splitlines()
+    for user, methods in RPC_USERS.items():
+        if f"rpcauth={user}:" not in conf:
+            key = f"{user.upper()}_RPC_PASSWORD"
+            password = env.get(key) or secrets.token_hex(32)
+            set_env(key, password)
+            salt = secrets.token_hex(16)
+            digest = hmac.new(salt.encode(), password.encode(), hashlib.sha256).hexdigest()
+            lines.append(f"rpcauth={user}:{salt}${digest}")
+        lines = [line for line in lines if not line.startswith(f"rpcwhitelist={user}:")]
+        lines.append(f"rpcwhitelist={user}:{methods}")
+    updated = "\n".join(lines) + "\n"
+    if updated != conf:
+        conf_path.write_text(updated)
+    # A changed file changes these labels in compose.yaml, so `up` restarts the service.
+    for name in ("bitcoin", "fulcrum"):
+        digest = hashlib.sha256((LOCAL / f"{name}.conf").read_bytes()).hexdigest()[:16]
+        set_env(f"{name.upper()}_CONF_HASH", digest)
+
+
+def bitcoin_conf(chain: str) -> str:
+    return "\n".join([
+        "# Written by ./workbench init. Options: https://github.com/bitcoin/bitcoin/blob/master/doc/bitcoin-conf.md",
+        "# The cache size (-dbcache) is set by ./workbench up, from the memory the modules leave.",
+        f"chain={chain}",
+        "server=1",
+        "txindex=1",
+        "rest=1",
+        "disablewallet=1",
+        "listenonion=0",
+        "rpcwhitelistdefault=0",
+        "",
+        f"[{chain}]",
+        # Same ports on every network. RPC is reachable only inside the stack's Docker network.
+        "rpcport=8332",
+        "rpcbind=0.0.0.0",
+        "rpcallowip=10.0.0.0/8",
+        "rpcallowip=172.16.0.0/12",
+        "rpcallowip=192.168.0.0/16",
+        "zmqpubhashblock=tcp://0.0.0.0:28332",  # Fulcrum
+        "zmqpubsequence=tcp://0.0.0.0:28333",  # mempool-events
+        # One login per service, each limited to the calls it makes (./workbench keeps these):
+    ]) + "\n"
+
+
+def fulcrum_conf(password: str) -> str:
+    return (
+        "# Written by ./workbench init. Options: https://github.com/cculianu/Fulcrum/blob/master/doc/fulcrum-example-config.conf\n"
+        "bitcoind = bitcoin:8332\n"
+        "rpcuser = fulcrum\n"
+        f"rpcpassword = {password}\n"
+        "tcp = 0.0.0.0:50001\n"
+        "ssl = 0.0.0.0:50002\n"
+        "peering = false\n"
+        "announce = false\n"
+        # A private server can afford addresses with long histories, such as exchanges'.
+        "max_history = 10000000\n"
+    )
+
+
+def write(path: Path, text: str) -> None:
+    with path.open("x") as file:
+        file.write(text)
+
+
+def read_env() -> dict:
+    if not ENV.exists():
+        raise RuntimeError("Run ./workbench init first.")
+    pairs = (line.split("=", 1) for line in ENV.read_text().splitlines() if "=" in line)
+    return {key: value for key, value in pairs}
+
+
+def set_env(key: str, value: str) -> None:
+    lines = [line for line in ENV.read_text().splitlines() if not line.startswith(f"{key}=")]
+    ENV.write_text("\n".join([*lines, f"{key}={value}"]) + "\n")
+
+
+# Commands
+
+
+def start(modules: list) -> None:
+    read_env()
+    check_docker()
+    complete_config()
+    env = read_env()
+    modules = modules or [m for m in env.get("COMPOSE_PROFILES", "").split(",") if m]
+    memory = docker_memory_gb()
+    need_memory = NODE["memory"] + sum(MODULES[m]["memory"] for m in modules)
+    if memory < need_memory:
+        print(f"Warning: Docker has {memory:.0f} GB of memory; these modules need about {need_memory:g} GB.")
+    free = free_disk_gb()
+    if env.get("NETWORK") == "mainnet" and free is not None:
+        used = sum(volume_sizes_gb().values()) + folder_size_gb(DATA)
+        need_disk = NODE["disk"] + sum(MODULES[m]["disk"] for m in modules) - used
+        if free < need_disk:
+            print(f"Warning: {free:.0f} GB free; these modules need about {need_disk:.0f} GB more.")
+    # The node's cache gets the memory the modules leave. It only shrinks on its own,
+    # so adding a module doesn't restart the node unless memory runs short.
+    cache = int(min(MAX_CACHE_MB, max(MIN_CACHE_MB, (memory - need_memory - 1) * 1024)))
+    current = int(env.get("BITCOIN_DBCACHE_MB") or 0)
+    if current and cache >= current:
+        cache = current
+    set_env("BITCOIN_DBCACHE_MB", str(cache))
+    set_env("COMPOSE_PROFILES", ",".join(modules))
+    print(f"Starting the node{' with ' + ', '.join(modules) if modules else ''} (node cache {cache} MB).")
+    # Published images are pulled; the others are built here.
+    subprocess.run([*COMPOSE, "pull", "--quiet", "--ignore-pull-failures"], cwd=ROOT,
+                   capture_output=True)
+    compose("up", "-d", "--remove-orphans")
+    # Compose leaves running the services of modules no longer chosen: stop them.
+    config = json.loads(capture([*COMPOSE, "--profile", "*", "config", "--format", "json"]) or "{}")
+    dropped = [name for name, service in config.get("services", {}).items()
+               if service.get("profiles") and not set(service["profiles"]) & set(modules)]
+    if dropped:
+        subprocess.run([*COMPOSE, "--profile", "*", "rm", "--stop", "--force", *dropped],
+                       cwd=ROOT, capture_output=True)
+    print("Follow the progress with ./workbench status.")
+
+
+def status() -> None:
+    env = read_env()
+    modules = env.get("COMPOSE_PROFILES", "").split(",")
+    info, error = rpc("getblockchaininfo")
+    if info is None:
+        print(f"Node: starting ({error})." if error else "Node: not running. Start it with ./workbench up.")
+        return
+    blocks, headers = info["blocks"], info["headers"]
+    if info["initialblockdownload"]:
+        print(f"Node: syncing, block {blocks:,} of {headers:,} ({100 * info['verificationprogress']:.1f}%).")
+    else:
+        print(f"Node: synced at block {blocks:,} ({env['NETWORK']}).")
+    index = (rpc("getindexinfo")[0] or {}).get("txindex", {})
+    if index and not index.get("synced"):
+        print(f"Transaction index: block {index.get('best_block_height', 0):,} of {blocks:,}.")
+    if "explorer" in modules:
+        ready, state = fulcrum_state()
+        print(f"Fulcrum: {state}")
+        if ready:
+            print(f"Explorer: http://{env.get('EXPLORER_BIND', '127.0.0.1')}:{env.get('EXPLORER_PORT', '8080')}")
+    if "data" in modules:
+        manifest = DATA / "chain" / "manifest.json"
+        ranges = json.loads(manifest.read_text())["ranges"] if manifest.exists() else []
+        if ranges:
+            print(f"Parquet export: up to block {ranges[-1]['end']:,} in data/chain.")
+        else:
+            print("Parquet export: waiting for the node's sync." if info["initialblockdownload"]
+                  else "Parquet export: starting.")
+    if "notebook" in modules:
+        print(f"Notebook: http://{env.get('NOTEBOOK_BIND', '127.0.0.1')}:{env.get('NOTEBOOK_PORT', '8888')}/lab?token={env['JUPYTER_TOKEN']}")
+    if "monitoring" in modules:
+        print(f"Grafana: http://{env.get('GRAFANA_BIND', '127.0.0.1')}:{env.get('GRAFANA_PORT', '3000')} (admin / {env['GRAFANA_PASSWORD']})")
+    print("\nDisk use:")
+    for name, size in {"data": folder_size_gb(DATA), **volume_sizes_gb()}.items():
+        print(f"  {name:<12} {size:8.1f} GB")
+    free = free_disk_gb()
+    if free is not None:
+        print(f"  {'free':<12} {free:8.1f} GB")
+    print()
+    compose("ps", "--format", "table {{.Service}}\t{{.Status}}")
+
+
+def backup() -> None:
+    env = read_env()
+    running = set(capture([*COMPOSE, "ps", "--services", "--status", "running"]).split())
+    folder = ROOT / "backups"
+    folder.mkdir(exist_ok=True)
+    archive = folder / f"{datetime.now():%Y-%m-%d-%H%M%S}.tar.gz"
+    parts = {}
+    if "mempool-db" in running:
+        parts["mempool.sql"] = [*COMPOSE, "exec", "-T", "mempool-db", "sh", "-c",
+                                'mariadb-dump --single-transaction -u mempool -p"$MARIADB_PASSWORD" mempool']
+    if "notebook" in running:
+        parts["notebooks.tar"] = [*COMPOSE, "exec", "-T", "notebook", "tar", "-C", "work", "-cf", "-", "."]
+    with tarfile.open(archive, "w:gz") as tar:
+        tar.add(ENV, ".env")
+        tar.add(LOCAL, "local")
+        for name, command in parts.items():
+            path = folder / name
+            path.write_bytes(subprocess.run(command, cwd=ROOT, check=True, capture_output=True).stdout)
+            tar.add(path, name)
+            path.unlink()
+    print(f"Saved {archive}.")
+    print("Not included: the chain and indexes, which can be rebuilt, and data/, which can be large.")
+    if "mempool-events" in env.get("COMPOSE_PROFILES", ""):
+        print("data/mempool cannot be rebuilt: copy it too if you need it.")
+
+
+def update() -> None:
+    read_env()
+    subprocess.run(["git", "pull", "--ff-only"], cwd=ROOT, check=True)
+    # Run the new version of this script, which may know new modules or settings.
+    os.execv(sys.executable, [sys.executable, str(ROOT / "workbench"), "up"])
+
+
+# Helpers
+
+
+def compose(*args: str) -> None:
+    subprocess.run([*COMPOSE, *args], cwd=ROOT, check=True)
+
+
+def capture(command: list) -> str:
+    return subprocess.run(command, cwd=ROOT, capture_output=True, text=True).stdout
+
+
+def check_docker() -> None:
+    try:
+        subprocess.run([*COMPOSE, "version"], check=True, capture_output=True)
+    except (OSError, subprocess.CalledProcessError):
+        raise RuntimeError("Docker with the Compose plugin is required: https://docs.docker.com/engine/install/") from None
+
+
+def rpc(method: str):
+    """(result, None), or (None, the node's message) while it starts, or (None, None)."""
+    result = subprocess.run(
+        [*COMPOSE, "exec", "-T", "bitcoin", "bitcoin-cli", "-datadir=/data",
+         "-conf=/config/bitcoin.conf", method],
+        cwd=ROOT, capture_output=True, text=True,
+    )
+    if result.returncode == 0:
+        return json.loads(result.stdout), None
+    message = re.search(r"error message:\s*(.+)", result.stderr)  # e.g. "Loading block index…"
+    return None, message.group(1).strip() if message else None
+
+
+def fulcrum_state():
+    """Fulcrum opens its ports once its index is complete; until then, its log tells the progress."""
+    probe = subprocess.run(
+        [*COMPOSE, "exec", "-T", "mempool-api", "node", "-e",
+         "require('net').connect(50001, 'fulcrum').on('connect', () => process.exit(0))"
+         ".on('error', () => process.exit(1))"],
+        cwd=ROOT, capture_output=True,
+    )
+    if probe.returncode == 0:
+        return True, "ready. Wallets: port 50001 (TCP) or 50002 (SSL)."
+    logs = capture([*COMPOSE, "logs", "--tail", "300", "--no-log-prefix", "fulcrum"])
+    progress = re.findall(r"Processed height: (\d+), ([\d.]+)%", logs)
+    if progress:
+        height, percent = progress[-1]
+        return False, f"indexing, block {int(height):,} ({percent}%)."
+    return False, "starting, or waiting for the node."
+
+
+def docker_memory_gb() -> float:
+    return int(capture(["docker", "info", "--format", "{{.MemTotal}}"]) or 0) / 2**30
+
+
+def free_disk_gb():
+    """Free space where Docker keeps volumes (inside the VM on macOS), if the node is running."""
+    out = capture([*COMPOSE, "exec", "-T", "bitcoin", "df", "-B1", "--output=avail", "/data"]).split()
+    return int(out[-1]) / 1e9 if out and out[-1].isdigit() else None
+
+
+def volume_sizes_gb() -> dict:
+    prefix = os.environ.get("COMPOSE_PROJECT_NAME", "bitcoin-workbench") + "_"
+    sizes = {}
+    for volume in json.loads(capture(["docker", "system", "df", "-v", "--format", "{{json .Volumes}}"]) or "[]"):
+        name = volume.get("Name", "")
+        if name.startswith(prefix):
+            sizes[name[len(prefix):]] = parse_size(volume.get("Size", "0B"))
+    return sizes
+
+
+def folder_size_gb(folder: Path) -> float:
+    return sum(f.stat().st_size for f in folder.rglob("*") if f.is_file()) / 1e9 if folder.exists() else 0.0
+
+
+def parse_size(text: str) -> float:
+    units = {"TB": 1e3, "GB": 1, "MB": 1e-3, "kB": 1e-6, "KB": 1e-6, "B": 1e-9}
+    for unit, factor in units.items():
+        if text.endswith(unit):
+            return float(text[: -len(unit)]) * factor
+    return 0.0
+
+
+if __name__ == "__main__":
+    main()

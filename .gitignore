@@ -1,0 +1,7 @@
+/.env
+/local/
+/data/
+/backups/
+/exporter/target/
+/compose.override.yaml
+.DS_Store

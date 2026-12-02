@@ -1,0 +1,5 @@
+apiVersion: 1
+providers:
+  - name: bitcoin-workbench
+    options:
+      path: /etc/grafana/dashboards

@@ -1,0 +1,122 @@
+# Bitcoin Workbench
+
+[![CI](https://github.com/VincenzoImp/bitcoin-workbench/actions/workflows/ci.yml/badge.svg)](https://github.com/VincenzoImp/bitcoin-workbench/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
+
+**Your own Bitcoin node as a research lab: a private explorer, the whole blockchain as SQL tables, and a record of every mempool event.**
+
+```sh
+git clone https://github.com/VincenzoImp/bitcoin-workbench.git
+cd bitcoin-workbench
+./workbench init
+./workbench up explorer data
+./workbench status
+```
+
+It needs Linux with [Docker Engine](https://docs.docker.com/engine/install/) and the Compose plugin, Python 3.9 or later, and an SSD. Everything stays on your machine.
+
+## Modules
+
+The node always runs. Each module is optional.
+
+| Module | What you get | Memory | Disk (mainnet) |
+|---|---|---|---|
+| *(node)* | Bitcoin Core 32.1: full archive with transaction index | 2 GB + cache | ~1 TB |
+| `explorer` | [mempool](https://github.com/mempool/mempool) explorer, and [Fulcrum](https://github.com/cculianu/Fulcrum) for your wallets | 5 GB | ~250 GB |
+| `data` | Every block, transaction, input and output as [Parquet](https://parquet.apache.org) tables | 2 GB | ~400 GB |
+| `mempool-events` | Every transaction entering or leaving the mempool, with the time seen and its fee | 0.5 GB | a few GB a month |
+| `notebook` | JupyterLab with DuckDB and example notebooks | 2 GB | — |
+| `monitoring` | Prometheus and a Grafana dashboard of the node | 1 GB | ~10 GB |
+
+| Machine | Fits |
+|---|---|
+| 4 cores, 8 GB, 2 TB | node, explorer, mempool-events |
+| 4–8 cores, 16 GB, 4 TB | all modules |
+
+`./workbench up` gives the node's cache the memory the modules leave, and warns when memory or disk run short. The first sync takes days on an SSD and weeks on a hard disk.
+
+To try it first, `./workbench init --network signet` runs on the signet test network: about 30 GB, synced in about half an hour on a laptop.
+
+## Use
+
+### Explorer and wallets
+
+The explorer is at <http://127.0.0.1:8080>. Wallets such as [Sparrow](https://sparrowwallet.com) or Electrum connect to port 50001 (TCP) or 50002 (SSL, self-signed). Fulcrum also serves addresses with very long histories.
+
+Ports listen on this machine only. To reach them from elsewhere, use an SSH tunnel, [Tailscale](https://tailscale.com) or WireGuard. Or set `EXPLORER_BIND`, `WALLET_BIND`, `NOTEBOOK_BIND` or `GRAFANA_BIND` in `.env` to a private address and run `./workbench up`. Docker's published ports bypass host firewalls such as UFW.
+
+### The blockchain in SQL
+
+The `data` module writes four tables to `data/chain/`, one file per difficulty period (2016 blocks):
+
+| Table | One row per | Main columns |
+|---|---|---|
+| `blocks` | block | `height`, `hash`, `time`, `size`, `weight`, `fees`, `subsidy`, `coinbase_script` |
+| `transactions` | transaction | `height`, `txid`, `vsize`, `weight`, `fee`, `input_count`, `output_count` |
+| `inputs` | spent output | `txid`, `vin`, `prev_txid`, `prev_vout`, `prev_value`, `prev_address`, `sequence` |
+| `outputs` | created output | `txid`, `vout`, `value`, `script_type`, `address`, `script_pubkey` |
+
+Amounts are in satoshis. Hashes are 32-byte values in explorer order. Query the files with [DuckDB](https://duckdb.org), on the machine or in the `notebook` module:
+
+```sql
+SELECT date_trunc('month', time) AS month, sum(fees) / 1e8 AS fees_btc
+FROM 'data/chain/blocks/*.parquet' GROUP BY 1 ORDER BY 1;
+
+SELECT * FROM 'data/chain/outputs/*.parquet' WHERE txid = unhex('<txid>');
+```
+
+The export reads raw blocks and the outputs they spend over Core's REST interface, in parallel. On signet it exported 333,000 blocks in 10 minutes on a laptop; mainnet blocks are much larger, so the first export takes longer. Afterwards it adds blocks with 6 confirmations, about once an hour. If the chain reorganizes, the affected files are written again.
+
+### Mempool events
+
+The `mempool-events` module writes `data/mempool/*.parquet`, one file per 10 minutes. Each start records a `snapshot` of the mempool, then every `tx_added` (with fee and size), `tx_removed` (replaced, expired or evicted), `block_connected` and `block_disconnected`. A `gap` marks notifications lost because the recorder fell behind. The [mempool notebook](notebooks/mempool.ipynb) measures arrivals, fee rates and confirmation times.
+
+### Notebook and monitoring
+
+The notebook's address and token, and Grafana's password, are in `./workbench status`. The example notebooks are copied to `work/examples`, where your edits are kept.
+
+### Commands
+
+| Command | Does |
+|---|---|
+| `./workbench init [--network signet\|testnet4\|regtest]` | writes `.env` and `local/`, with new passwords |
+| `./workbench up [MODULE ...]` | starts the node and modules; without names, the last ones chosen |
+| `./workbench status` | sync progress, addresses and passwords, disk use |
+| `./workbench logs [SERVICE]` | follows logs |
+| `./workbench down` | stops everything, keeping the data. Run it before rebooting the machine. |
+| `./workbench backup` | archives `.env`, `local/`, the explorer database and your notebooks |
+| `./workbench update` | pulls the latest version and restarts |
+
+Node options go in `local/bitcoin.conf`, then `./workbench up`. The cache size is set by `./workbench up`. Other changes to the services go in `compose.override.yaml`.
+
+## Security
+
+- **Verified node.** The Bitcoin Core image is built from the official release, and only if at least 5 of the builders in [guix.sigs](https://github.com/bitcoin-core/guix.sigs) signed it with valid keys.
+- **Least privilege.** RPC is not published outside Docker, and each service has its own login, limited to the calls it makes. Core's REST interface, read-only, is open to the stack's containers. Containers drop all Linux capabilities, and most have a read-only file system.
+- **No phoning home.** mempool's price and mining-pool updates are off, as are Grafana's analytics.
+- **Pinned versions.** Third-party images are pinned by digest. This project's images are built by CI from this repository, with provenance attestations, and a published version never changes. Dependabot proposes updates.
+
+For privacy towards other nodes, add Tor or I2P to `local/bitcoin.conf`, following Core's [Tor](https://github.com/bitcoin/bitcoin/blob/master/doc/tor.md) and [I2P](https://github.com/bitcoin/bitcoin/blob/master/doc/i2p.md) guides.
+
+Back up `.env`, `local/` and `backups/`: they hold the passwords. The chain and its indexes can be rebuilt; `data/mempool` cannot.
+
+## Works with
+
+These tools read the same node. They are not modules here, because they need their own build or extra privileges:
+
+- [Bitview / Bitcoin Research Kit](https://github.com/bitcoinresearchkit/mono): hundreds of on-chain metrics. Give it the `bitcoin-workbench_bitcoin` volume read-only.
+- [fork-observer](https://github.com/0xB10C/fork-observer) and [miningpool-observer](https://github.com/0xB10C/miningpool-observer): stale blocks, and the templates pools mine.
+- [peer-observer](https://github.com/0xB10C/peer-observer): P2P telemetry. Needs a patched Core and eBPF privileges.
+
+## Develop
+
+```sh
+tests/smoke.sh               # regtest: every module, real transactions, a reorganization, data checked
+cd exporter && cargo test    # the Parquet exporter
+```
+
+The exporter also works alone, against any Bitcoin Core 30 or later with `rest=1`: `bitcoin-parquet --node http://<node>:8332 sync --dir chain`.
+
+## License
+
+[MIT](LICENSE). The components keep their own licenses.
