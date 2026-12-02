@@ -35,14 +35,14 @@ NETWORKS = {  # name: (bitcoin.conf chain, mempool network)
     "testnet4": ("testnet4", "testnet4"),
     "regtest": ("regtest", "regtest"),
 }
-# Typical memory (GB) and mainnet disk (GB) of the node and of each module.
+# Memory (GB) and mainnet disk (GB) to plan for, from measurements on signet (see README).
 NODE = {"memory": 2, "disk": 1000}
 MODULES = {
-    "explorer": {"memory": 5, "disk": 250},
-    "data": {"memory": 2, "disk": 400},
-    "mempool-events": {"memory": 0.5, "disk": 20},
+    "explorer": {"memory": 5, "disk": 300},  # Fulcrum peaks at 4 GB while indexing
+    "data": {"memory": 1, "disk": 400},
+    "mempool-events": {"memory": 0.1, "disk": 20},
     "notebook": {"memory": 2, "disk": 0},
-    "monitoring": {"memory": 1, "disk": 10},
+    "monitoring": {"memory": 0.5, "disk": 10},
 }
 # What each service may ask the node. Anything else is refused.
 RPC_USERS = {
