@@ -13,23 +13,20 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail};
 use bitcoin::{BlockHash, Network};
 use parquet::arrow::ArrowWriter;
-use parquet::basic::{Compression, ZstdLevel};
-use parquet::file::properties::WriterProperties;
 use rayon::prelude::*;
 use serde_json::{Value, json};
 
 use crate::rest::Rest;
-use crate::tables::{Rows, TABLES, schemas};
+use crate::tables::{Rows, TABLES, schemas, writer_properties};
 
 const PERIOD: u32 = 2016;
-const CHUNK: u32 = 64; // blocks fetched in parallel, then written in order
+const CHUNK: u32 = 64; // blocks fetched together (by --jobs threads), then written in order
 const FOLLOW_BATCH: u32 = 6; // when following the tip, export in batches of about an hour
 
 pub struct Options {
     pub dir: PathBuf,
     pub confirmations: u32,
     pub follow: bool,
-    pub stop_at: Option<u32>,
 }
 
 #[derive(Clone)]
@@ -46,11 +43,7 @@ pub fn run(rest: &Rest, options: &Options) -> Result<()> {
     let mut waited = false;
     loop {
         let info = rest.chain_info()?;
-        // A fixed range the node already has can be exported during the initial sync.
-        let have_range = options
-            .stop_at
-            .is_some_and(|stop| stop + options.confirmations <= info.height);
-        if info.syncing && !have_range {
+        if info.syncing {
             if !waited {
                 eprintln!(
                     "Waiting for the node's initial sync (block {}).",
@@ -67,7 +60,6 @@ pub fn run(rest: &Rest, options: &Options) -> Result<()> {
         merge_finished_periods(rest, &options.dir, &mut ranges, info.network)?;
 
         let target = info.height + 1 - options.confirmations.min(info.height + 1);
-        let target = options.stop_at.map_or(target, |stop| stop.min(target));
         let mut next = ranges.last().map_or(0, |r| r.end + 1);
         while next <= target {
             let period_end = (next / PERIOD + 1) * PERIOD - 1;
@@ -88,7 +80,7 @@ pub fn run(rest: &Rest, options: &Options) -> Result<()> {
             merge_finished_periods(rest, &options.dir, &mut ranges, info.network)?;
             next = end + 1;
         }
-        if !options.follow || options.stop_at.is_some_and(|stop| next > stop) {
+        if !options.follow {
             return Ok(());
         }
         sleep(Duration::from_secs(60));
@@ -105,9 +97,7 @@ fn export(
     mut previous: Option<BlockHash>,
     network: Network,
 ) -> Result<Range> {
-    let props = WriterProperties::builder()
-        .set_compression(Compression::ZSTD(ZstdLevel::try_new(3)?))
-        .build();
+    let props = writer_properties();
     let name = file_name(start, end);
     let mut writers = Vec::new();
     for (table, schema) in TABLES.iter().zip(schemas()) {

@@ -1,15 +1,5 @@
 #!/usr/bin/env python3
-"""Run a Bitcoin node with optional research modules.
-
-  ./workbench init                       a few questions, then configuration and passwords
-  ./workbench set CHOICE VALUE           change a choice made at init (use, privacy, access, storage)
-  ./workbench up [MODULE ...]            start the node and the modules of your choices
-  ./workbench status                     choices, sync progress, addresses and disk use
-  ./workbench logs [SERVICE]             follow logs
-  ./workbench down                       stop everything (data is kept)
-  ./workbench backup                     archive configuration, databases and notebooks
-  ./workbench update                     get the latest version and restart
-"""
+"""Your own Bitcoin node, set up as a research lab. Run ./workbench COMMAND --help for details."""
 
 import argparse
 import hashlib
@@ -20,6 +10,7 @@ import os
 import re
 import secrets
 import shutil
+import socket
 import subprocess
 import sys
 import tarfile
@@ -35,7 +26,7 @@ NETWORKS = {  # name: (bitcoin.conf chain, mempool network)
     "testnet4": ("testnet4", "testnet4"),
     "regtest": ("regtest", "regtest"),
 }
-# Memory (GB) and mainnet disk (GB) to plan for, from measurements on signet (see README).
+# Memory (GB) and mainnet disk (GB) to plan for, from measurements on signet (docs/resources.md).
 NODE = {"memory": 2, "disk": 1000}
 MODULES = {
     "explorer": {"memory": 5, "disk": 300},  # Fulcrum peaks at 4 GB while indexing
@@ -69,7 +60,7 @@ USES = {
 }
 CHOICES = {  # name: (values, default, question)
     "network": (list(NETWORKS), "mainnet", "Network"),
-    "use": (list(USES), "personal", "Use: personal (wallets, explorer), research (+ data, notebook), full (+ monitoring)"),
+    "use": (list(USES), "personal", "Use: personal (node, explorer), research (+ data, mempool events, notebook), full (+ monitoring)"),
     "privacy": (["standard", "tor"], "standard", "Privacy: standard, or tor (peers only over Tor, after the first sync)"),
     "access": (None, "local", "Access: local (this machine), lan (all its networks), onion (anywhere, over Tor), or one address"),
     "storage": (None, "docker", "Storage: docker, or a folder for the chain, indexes and data"),
@@ -96,6 +87,7 @@ HELPER_IMAGE = "debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74
 SECRETS = {"MEMPOOL_DB_PASSWORD": 32, "JUPYTER_TOKEN": 24, "GRAFANA_PASSWORD": 12}  # name: bytes
 MIN_CACHE_MB, MAX_CACHE_MB = 450, 12000  # a cache larger than the chainstate doesn't help
 COMPOSE = ["docker", "compose"]
+COMPOSE_KEYS = ("COMPOSE_FILE", "COMPOSE_PROFILES")  # taken from .env, even if the shell sets them
 
 
 def main() -> None:
@@ -113,11 +105,11 @@ def main() -> None:
     choose.add_argument("value")
     up = commands.add_parser("up", help="start the node and modules")
     up.add_argument("modules", nargs="*", metavar="MODULE", help=", ".join(MODULES))
-    commands.add_parser("status", help="sync progress, addresses and disk use")
+    commands.add_parser("status", help="choices, sync progress, addresses and disk use")
     logs = commands.add_parser("logs", help="follow logs")
     logs.add_argument("service", nargs="?")
     commands.add_parser("down", help="stop everything; data is kept")
-    commands.add_parser("backup", help="archive configuration, databases and notebooks")
+    commands.add_parser("backup", help="archive configuration, databases, notebooks and onion keys")
     commands.add_parser("update", help="get the latest version and restart")
     args = parser.parse_args()
     use_env_for_compose()
@@ -319,14 +311,6 @@ def describe(env: dict) -> str:
 def complete_config() -> None:
     """Add the secrets and RPC logins that newer modules need, keeping everything else."""
     env = read_env()
-    if "USE" not in env:  # configured before choices existed: keep its modules
-        set_env("USE", "custom")
-        set_env("MODULES", env.get("COMPOSE_PROFILES", ""))
-    for key, default in (("ACCESS", "local"), ("PRIVACY", "standard"), ("STORAGE", "docker"),
-                         ("MEMPOOL_ROOT_NETWORK", "" if env.get("NETWORK") == "mainnet"
-                          else env.get("MEMPOOL_NETWORK", ""))):
-        if key not in env:
-            set_env(key, default)
     for key, size in SECRETS.items():
         if not env.get(key):
             set_env(key, secrets.token_hex(size))
@@ -413,8 +397,6 @@ def set_env(key: str, value: str) -> None:
         os.environ[key] = value
 
 
-COMPOSE_KEYS = ("COMPOSE_FILE", "COMPOSE_PROFILES")
-
 
 def use_env_for_compose() -> None:
     """.env decides the compose files and profiles, even if the shell sets them too."""
@@ -446,7 +428,7 @@ def start(modules: list) -> None:
     access = env.get("ACCESS", "local")
     set_env("BIND", {"local": "127.0.0.1", "onion": "127.0.0.1", "lan": "0.0.0.0"}.get(access, access))
     prepare_storage(env)
-    tor = (["tor"] if env.get("PRIVACY") == "tor" else []) + (["onion"] if env.get("ACCESS") == "onion" else [])
+    tor = (["tor"] if env.get("PRIVACY") == "tor" else []) + (["onion"] if access == "onion" else [])
     write_torrc(modules if "onion" in tor else [])
     apply_privacy(env.get("PRIVACY") == "tor")
     complete_config()  # again: records the hashes of the files just written
@@ -642,7 +624,6 @@ def host(env: dict) -> str:
         return access
     if access != "lan":
         return "127.0.0.1"
-    import socket
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
         try:
             probe.connect(("192.0.2.1", 9))  # no packet is sent; this picks the outgoing interface

@@ -5,7 +5,7 @@
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -18,10 +18,10 @@ use arrow::datatypes::{DataType, Field, Schema, TimeUnit};
 use base64::Engine;
 use bitcoin::hex::{DisplayHex, FromHex};
 use parquet::arrow::ArrowWriter;
-use parquet::basic::{Compression, ZstdLevel};
-use parquet::file::properties::WriterProperties;
 use serde_json::{Value, json};
 use zeromq::{Socket, SocketRecv};
+
+use crate::tables::writer_properties;
 
 pub struct Options {
     pub dir: PathBuf,
@@ -135,10 +135,10 @@ pub fn run(node: &str, options: &Options) -> Result<()> {
                         if let (Some(last), Some(this)) = (last_zmq_sequence, event.zmq_sequence)
                             && this != last.wrapping_add(1)
                         {
-                                eprintln!("Notifications lost after number {last} (counter now {this}); recorded a gap.");
-                                let mut gap = new_event("gap", [0; 32]);
-                                gap.zmq_sequence = Some(this);
-                                to_writer.send(gap)?;
+                            eprintln!("Notifications lost after number {last} (now {this}): recorded a gap.");
+                            let mut gap = new_event("gap", [0; 32]);
+                            gap.zmq_sequence = Some(this);
+                            to_writer.send(gap)?;
                         }
                         last_zmq_sequence = event.zmq_sequence.or(last_zmq_sequence);
                         if event.kind == "tx_added" {
@@ -214,8 +214,8 @@ fn write_files(dir: &Path, rotate: Duration, inbox: Receiver<Event>) -> Result<(
                 events.push(event);
                 false
             }
-            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => true,
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => false,
+            Err(RecvTimeoutError::Disconnected) => true,
+            Err(RecvTimeoutError::Timeout) => false,
         };
         if stop || SystemTime::now() >= deadline {
             if !events.is_empty() {
@@ -231,7 +231,7 @@ fn write_files(dir: &Path, rotate: Duration, inbox: Receiver<Event>) -> Result<(
 
 fn write_file(dir: &Path, events: Vec<Event>) -> Result<()> {
     let first = events[0].time_us;
-    let name = format!("{}", first); // microseconds since 1970: sorts by time
+    let name = first.to_string(); // microseconds since 1970, so files sort by time
     let schema = Arc::new(Schema::new(vec![
         Field::new(
             "time",
@@ -268,13 +268,11 @@ fn write_file(dir: &Path, events: Vec<Event>) -> Result<()> {
         Arc::new(UInt32Array::from_iter(events.iter().map(|e| e.weight))),
     ];
     let batch = RecordBatch::try_new(schema.clone(), columns)?;
-    let props = WriterProperties::builder()
-        .set_compression(Compression::ZSTD(ZstdLevel::try_new(3)?))
-        .build();
     let temporary = dir.join(format!(".{name}.tmp"));
-    let mut writer = ArrowWriter::try_new(File::create(&temporary)?, schema, Some(props))?;
+    let mut writer =
+        ArrowWriter::try_new(File::create(&temporary)?, schema, Some(writer_properties()))?;
     writer.write(&batch)?;
-    writer.close()?;
+    writer.into_inner()?.sync_all()?; // this record cannot be rebuilt: on disk before it counts
     fs::rename(temporary, dir.join(format!("{name}.parquet")))?;
     Ok(())
 }

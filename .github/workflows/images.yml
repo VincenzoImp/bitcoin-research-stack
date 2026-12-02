@@ -1,7 +1,5 @@
-# Publishes this project's images when a release is published: one repository,
-# vincenzoimp/bitcoin-workbench on Docker Hub, mirrored on GHCR, with one tag per
-# component and version (bitcoin-32.1, parquet-0.1.0, …), for amd64 and arm64.
-# A tag that exists is never overwritten: to publish a change, bump it in compose.yaml.
+# Publishes this project's images on a release. A tag that exists is never
+# overwritten: to publish a change, bump the tag in compose.yaml.
 name: Images
 on:
   release:
@@ -64,15 +62,3 @@ jobs:
           subject-name: ${{ env.MIRROR }}
           subject-digest: ${{ steps.push.outputs.digest }}
           push-to-registry: true
-
-  description:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: peter-evans/dockerhub-description@1b9a80c056b620d92cedb9d9b5a223409c68ddfa # v5.0.0
-        with:
-          username: ${{ secrets.DOCKERHUB_USERNAME }}
-          password: ${{ secrets.DOCKERHUB_TOKEN }}
-          repository: vincenzoimp/bitcoin-workbench
-          short-description: Your own Bitcoin node as a research lab. Images for github.com/VincenzoImp/bitcoin-workbench
-          readme-filepath: docker/README.md
