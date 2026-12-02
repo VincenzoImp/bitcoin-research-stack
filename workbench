@@ -2,7 +2,7 @@
 """Run a Bitcoin node with optional research modules.
 
   ./workbench init                       a few questions, then configuration and passwords
-  ./workbench set CHOICE VALUE           change a choice made at init (use, access, storage)
+  ./workbench set CHOICE VALUE           change a choice made at init (use, privacy, access, storage)
   ./workbench up [MODULE ...]            start the node and the modules of your choices
   ./workbench status                     choices, sync progress, addresses and disk use
   ./workbench logs [SERVICE]             follow logs
@@ -70,13 +70,27 @@ USES = {
 CHOICES = {  # name: (values, default, question)
     "network": (list(NETWORKS), "mainnet", "Network"),
     "use": (list(USES), "personal", "Use: personal (wallets, explorer), research (+ data, notebook), full (+ monitoring)"),
-    "privacy": (["standard"], "standard", "Privacy"),  # tor comes next
-    "access": (None, "local", "Access: local (this machine), lan (home network and VPNs), or one address to listen on"),
+    "privacy": (["standard", "tor"], "standard", "Privacy: standard, or tor (peers only over Tor, after the first sync)"),
+    "access": (None, "local", "Access: local (this machine), lan (all its networks), onion (anywhere, over Tor), or one address"),
     "storage": (None, "docker", "Storage: docker, or a folder for the chain, indexes and data"),
 }
 # Volumes and the user that owns each, for storage in a folder.
 VOLUMES = {"bitcoin": "1000:1000", "fulcrum": "0:0", "mempool-db": "999:999",
-           "notebooks": "1000:100", "prometheus": "65534:65534", "grafana": "472:0"}
+           "notebooks": "1000:100", "prometheus": "65534:65534", "grafana": "472:0", "tor": "1001:1001"}
+# Onion services for access onion: module -> (name, [(onion port, service, port)]).
+ONION_SERVICES = {
+    "explorer": [("explorer", [(80, "mempool-web", 8080)]),
+                 ("wallet", [(50001, "fulcrum", 50001), (50002, "fulcrum", 50002)])],
+    "notebook": [("notebook", [(80, "notebook", 8888)])],
+    "monitoring": [("grafana", [(80, "grafana", 3000)])],
+}
+PRIVACY_BEGIN, PRIVACY_END = "# privacy tor (managed by ./workbench):", "# end of privacy tor"
+PRIVACY_LINES = [
+    "proxy=tor:9050",  # every connection through Tor
+    "onlynet=onion",  # peers only on Tor: this machine's IP never reaches them
+    "dnsseed=0",  # no DNS seed lookups; onion peers come from the saved peer list
+    "listen=0",  # no inbound connections
+]
 HELPER_IMAGE = "debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0"
 SECRETS = {"MEMPOOL_DB_PASSWORD": 32, "JUPYTER_TOKEN": 24, "GRAFANA_PASSWORD": 12}  # name: bytes
 MIN_CACHE_MB, MAX_CACHE_MB = 450, 12000  # a cache larger than the chainstate doesn't help
@@ -94,7 +108,7 @@ def main() -> None:
     for name, (values, _, _) in CHOICES.items():
         init.add_argument(f"--{name}", choices=values)
     choose = commands.add_parser("set", help="change a choice made at init")
-    choose.add_argument("choice", choices=["use", "access", "storage"])
+    choose.add_argument("choice", choices=["use", "privacy", "access", "storage"])
     choose.add_argument("value")
     up = commands.add_parser("up", help="start the node and modules")
     up.add_argument("modules", nargs="*", metavar="MODULE", help=", ".join(MODULES))
@@ -173,11 +187,11 @@ def check_choice(name: str, value: str) -> str:
     values = CHOICES[name][0]
     if values is not None and value not in values:
         raise RuntimeError(f"{name} must be one of: {', '.join(values)}.")
-    if name == "access" and value not in ("local", "lan"):
+    if name == "access" and value not in ("local", "lan", "onion"):
         try:
             ipaddress.IPv4Address(value)
         except ValueError:
-            raise RuntimeError("access must be local, lan, or an IPv4 address of this machine.") from None
+            raise RuntimeError("access must be local, lan, onion, or an IPv4 address of this machine.") from None
     if name == "storage" and value != "docker":
         path = Path(value).expanduser().absolute()
         if not re.fullmatch(r"[A-Za-z0-9._/ -]+", str(path)):
@@ -233,6 +247,49 @@ def prepare_storage(env: dict) -> None:
     set_env("COMPOSE_FILE", ":".join(files))
 
 
+def write_torrc(modules: list) -> None:
+    lines = [
+        "# Written by ./workbench up.",
+        "SocksPort 0.0.0.0:9050",
+        *[f"SocksPolicy accept {net}" for net in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")],
+        "SocksPolicy reject *",
+        "DataDirectory /var/lib/tor",
+        "Log notice stdout",
+    ]
+    for module in modules:
+        for name, ports in ONION_SERVICES.get(module, []):
+            lines.append(f"HiddenServiceDir /var/lib/tor/{name}")
+            lines += [f"HiddenServicePort {port} @{service}@:{target}" for port, service, target in ports]
+    (LOCAL / "torrc").write_text("\n".join(lines) + "\n")
+    (LOCAL / "torrc").chmod(0o644)  # read by Tor's user in its container
+
+
+def apply_privacy(tor: bool) -> None:
+    """Add or remove the Tor settings in bitcoin.conf. They wait for the first sync to end."""
+    path = LOCAL / "bitcoin.conf"
+    text = path.read_text()
+    has_block = PRIVACY_BEGIN in text
+    if has_block:
+        start, end = text.index(PRIVACY_BEGIN), text.index(PRIVACY_END) + len(PRIVACY_END) + 1
+        text = text[:start] + text[end:]
+    if tor:
+        info, _ = rpc("getblockchaininfo")
+        if info is None and not has_block:
+            print("Privacy tor starts after the node's first sync: run ./workbench up again then.")
+        elif info is not None and info["initialblockdownload"]:
+            print("The first sync runs over clearnet, much faster. When ./workbench status says it is "
+                  "done, run ./workbench up to switch to Tor.")
+        else:
+            text = text.replace(f"\n[", f"\n{PRIVACY_BEGIN}\n" + "\n".join(PRIVACY_LINES) + f"\n{PRIVACY_END}\n\n[", 1)
+    path.write_text(text)
+
+
+def onion_addresses() -> dict:
+    out = capture([*COMPOSE, "exec", "-T", "tor", "sh", "-c",
+                   "for d in /var/lib/tor/*/hostname; do echo $(basename $(dirname $d)) $(cat $d); done"])
+    return dict(line.split() for line in out.splitlines() if len(line.split()) == 2)
+
+
 def data_path(env: dict) -> Path:
     return Path(env.get("DATA_PATH") or ROOT / "data")
 
@@ -279,9 +336,10 @@ def complete_config() -> None:
     if updated != conf:
         conf_path.write_text(updated)
     # A changed file changes these labels in compose.yaml, so `up` restarts the service.
-    for name in ("bitcoin", "fulcrum"):
-        digest = hashlib.sha256((LOCAL / f"{name}.conf").read_bytes()).hexdigest()[:16]
-        set_env(f"{name.upper()}_CONF_HASH", digest)
+    for name, file in (("bitcoin", "bitcoin.conf"), ("fulcrum", "fulcrum.conf"), ("tor", "torrc")):
+        if (LOCAL / file).exists():
+            digest = hashlib.sha256((LOCAL / file).read_bytes()).hexdigest()[:16]
+            set_env(f"{name.upper()}_CONF_HASH", digest)
 
 
 def bitcoin_conf(chain: str) -> str:
@@ -364,18 +422,22 @@ def use_env_for_compose() -> None:
 def start(modules: list) -> None:
     read_env()
     check_docker()
-    complete_config()
     unknown = set(modules) - set(MODULES)
     if unknown:
         raise RuntimeError(f"Unknown module {', '.join(sorted(unknown))}. Modules: {', '.join(MODULES)}.")
+    complete_config()
     if modules:  # an explicit list replaces the use chosen at init
         set_env("USE", "custom")
         set_env("MODULES", ",".join(modules))
     env = read_env()
     modules = USES.get(env.get("USE", "personal")) or [m for m in env.get("MODULES", "").split(",") if m]
     access = env.get("ACCESS", "local")
-    set_env("BIND", {"local": "127.0.0.1", "lan": "0.0.0.0"}.get(access, access))
+    set_env("BIND", {"local": "127.0.0.1", "onion": "127.0.0.1", "lan": "0.0.0.0"}.get(access, access))
     prepare_storage(env)
+    tor = env.get("PRIVACY") == "tor" or env.get("ACCESS") == "onion"
+    write_torrc(modules if env.get("ACCESS") == "onion" else [])
+    apply_privacy(env.get("PRIVACY") == "tor")
+    complete_config()  # again: records the hashes of the files just written
     env = read_env()
     memory = docker_memory_gb()
     need_memory = NODE["memory"] + sum(MODULES[m]["memory"] for m in modules)
@@ -394,7 +456,7 @@ def start(modules: list) -> None:
     if current and cache >= current:
         cache = current
     set_env("BITCOIN_DBCACHE_MB", str(cache))
-    set_env("COMPOSE_PROFILES", ",".join(modules))
+    set_env("COMPOSE_PROFILES", ",".join(modules + (["tor"] if tor else [])))
     print(f"Starting the node{' with ' + ', '.join(modules) if modules else ''} (node cache {cache} MB).")
     # Published images are pulled; the others are built here.
     subprocess.run([*COMPOSE, "pull", "--quiet", "--ignore-pull-failures"], cwd=ROOT,
@@ -403,7 +465,7 @@ def start(modules: list) -> None:
     # Compose leaves running the services of modules no longer chosen: stop them.
     config = json.loads(capture([*COMPOSE, "--profile", "*", "config", "--format", "json"]) or "{}")
     dropped = [name for name, service in config.get("services", {}).items()
-               if service.get("profiles") and not set(service["profiles"]) & set(modules)]
+               if service.get("profiles") and not set(service["profiles"]) & set(modules + (["tor"] if tor else []))]
     if dropped:
         subprocess.run([*COMPOSE, "--profile", "*", "rm", "--stop", "--force", *dropped],
                        cwd=ROOT, capture_output=True)
@@ -427,6 +489,19 @@ def status() -> None:
         print(f"Node: syncing, block {blocks:,} of {headers:,} ({100 * info['verificationprogress']:.1f}%).")
     else:
         print(f"Node: synced at block {blocks:,} ({env['NETWORK']}).")
+    if env.get("PRIVACY") == "tor":
+        if PRIVACY_BEGIN in (LOCAL / "bitcoin.conf").read_text():
+            peers = rpc("getpeerinfo")[0] or []
+            clear = [p for p in peers if p.get("network") != "onion"]
+            print(f"Privacy: Tor, {len(peers) - len(clear)} onion peers."
+                  + (f" Warning: {len(clear)} peers are not on Tor." if clear else ""))
+        elif info["initialblockdownload"]:
+            print("Privacy: Tor starts after the first sync.")
+        else:
+            print("Privacy: the first sync is done. Run ./workbench up to switch to Tor.")
+    if env.get("ACCESS") == "onion":
+        for name, address in onion_addresses().items():
+            print(f"Onion {name}: {address}" + (" (ports 50001, 50002)" if name == "wallet" else ""))
     index = (rpc("getindexinfo")[0] or {}).get("txindex", {})
     if index and not index.get("synced"):
         print(f"Transaction index: block {index.get('best_block_height', 0):,} of {blocks:,}.")
@@ -467,6 +542,9 @@ def backup() -> None:
     if "mempool-db" in running:
         parts["mempool.sql"] = [*COMPOSE, "exec", "-T", "mempool-db", "sh", "-c",
                                 'mariadb-dump --single-transaction -u mempool -p"$MARIADB_PASSWORD" mempool']
+    if "tor" in running:
+        parts["onion-keys.tar"] = [*COMPOSE, "exec", "-T", "tor", "tar", "-C", "/var/lib/tor", "-cf", "-",
+                                   "--exclude", "keys", "--exclude", "cached-*", "--exclude", "state", "."]
     if "notebook" in running:
         parts["notebooks.tar"] = [*COMPOSE, "exec", "-T", "notebook", "tar", "-C", "work", "-cf", "-", "."]
     with tarfile.open(archive, "w:gz") as tar:
@@ -542,9 +620,9 @@ def fulcrum_state():
 def host(env: dict) -> str:
     """The address to type in a browser: this machine's, or its LAN address with access lan."""
     access = env.get("ACCESS", "local")
-    if access not in ("local", "lan"):
+    if access not in ("local", "lan", "onion"):
         return access
-    if access == "local":
+    if access != "lan":
         return "127.0.0.1"
     import socket
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:

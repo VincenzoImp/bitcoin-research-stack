@@ -181,6 +181,18 @@ services:
     networks: [web]
     mem_limit: 4g
 
+  tor:
+    <<: [*service, *read-only]
+    profiles: [tor]
+    build: {context: images, dockerfile: tor.Dockerfile}
+    image: ghcr.io/vincenzoimp/bitcoin-workbench/tor:0.4.9.15
+    labels: {conf-hash: "${TOR_CONF_HASH:-}"}
+    volumes:
+      - tor:/var/lib/tor  # onion service keys
+      - ./local/torrc:/etc/tor/torrc:ro
+    networks: [node, web]
+    mem_limit: 256m
+
   bitcoin-exporter:
     <<: [*service, *read-only]
     profiles: [monitoring]
@@ -242,3 +254,4 @@ volumes:
   notebooks:
   prometheus:
   grafana:
+  tor:

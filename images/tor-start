@@ -1,0 +1,16 @@
+#!/bin/sh
+# Onion services need IP addresses: wait for the services named in the torrc
+# (written by ./workbench as @name@), put their addresses in, then start Tor.
+set -eu
+script=""
+for name in $(grep -o '@[a-z-]*@' /etc/tor/torrc | sort -u | tr -d @); do
+    tries=0
+    until ip=$(getent hosts "$name" | cut -d' ' -f1) && [ -n "$ip" ]; do
+        tries=$((tries + 1))
+        if [ "$tries" -ge 120 ]; then echo "tor-start: $name not found" >&2; exit 1; fi
+        sleep 1
+    done
+    script="$script s/@$name@/$ip/g;"
+done
+sed "$script" /etc/tor/torrc > /tmp/torrc
+exec tor -f /tmp/torrc
