@@ -23,8 +23,8 @@ It needs Linux with [Docker Engine](https://docs.docker.com/engine/install/) and
 |---|---|---|
 | `network` | `mainnet`, `signet`, `testnet4`, `regtest` | `mainnet` |
 | `use` | `personal`: node and explorer. `research`: also data, mempool-events, notebook. `full`: also monitoring. | `personal` |
-| `privacy` | `standard` | `standard` |
-| `access` | `local`: this machine only. `lan`: every network of this machine. Or one of its addresses, such as its Tailscale address. | `local` |
+| `privacy` | `standard`, or `tor`: the node talks to other nodes only over Tor | `standard` |
+| `access` | `local`: this machine only. `lan`: every network of this machine. `onion`: anywhere, through Tor onion addresses. Or one of its addresses, such as its Tailscale address. | `local` |
 | `storage` | `docker`, or a folder such as `/mnt/bitcoin` for the chain, indexes and data. Fixed once data is in it. | `docker` |
 
 `./workbench up explorer data` runs a custom set of modules instead.
@@ -58,6 +58,14 @@ To try it first, choose `signet`: a test network of about 30 GB, synced in about
 The explorer is on port 8080: `./workbench status` prints the address. Wallets such as [Sparrow](https://sparrowwallet.com) or Electrum connect to port 50001 (TCP) or 50002 (SSL, self-signed). Fulcrum also serves addresses with very long histories.
 
 With `access local`, everything listens on this machine only; use an SSH tunnel to reach it. With `access lan`, other devices on your networks can connect. Setting `access` to the machine's [Tailscale](https://tailscale.com) address serves your tailnet only, encrypted. The notebook runs code and its token travels unencrypted over plain HTTP: prefer the Tailscale address to `lan`. Docker's published ports bypass host firewalls such as UFW, so never use `lan` on a machine with a public IP. RPC and the databases are never published.
+
+### Privacy
+
+With `privacy tor`, the node connects only to peers on Tor, accepts no inbound connections and makes no DNS seed lookups, so your IP address cannot be linked to the node or to the transactions you broadcast. The first sync runs over the open network, which is much faster; when `./workbench status` says it is done, run `./workbench up` to switch. `status` then shows the number of onion peers.
+
+Your wallets already keep your addresses private without Tor: they ask your own node, not someone else's server.
+
+With `access onion`, `status` prints `.onion` addresses for the explorer, the wallet port, the notebook and Grafana. Open them in [Tor Browser](https://www.torproject.org), or set a wallet such as Sparrow to use Tor. No router port is opened. The keys of these addresses are in `./workbench backup`.
 
 ### The blockchain in SQL
 
@@ -94,12 +102,12 @@ The notebook's address and token, and Grafana's password, are in `./workbench st
 | Command | Does |
 |---|---|
 | `./workbench init` | asks the choices, writes `.env` and `local/` with new passwords |
-| `./workbench set CHOICE VALUE` | changes `use`, `access` or `storage`; `./workbench up` applies it |
+| `./workbench set CHOICE VALUE` | changes `use`, `privacy`, `access` or `storage`; `./workbench up` applies it |
 | `./workbench up [MODULE ...]` | starts the node and the modules of your choices, or the ones named |
 | `./workbench status` | choices, sync progress, addresses and passwords, disk use |
 | `./workbench logs [SERVICE]` | follows logs |
 | `./workbench down` | stops everything, keeping the data. Run it before rebooting the machine. |
-| `./workbench backup` | archives `.env`, `local/`, the explorer database and your notebooks |
+| `./workbench backup` | archives `.env`, `local/`, the explorer database, your notebooks and the onion keys |
 | `./workbench update` | pulls the latest version and restarts |
 
 Node options go in `local/bitcoin.conf`, then `./workbench up`. The cache size is set by `./workbench up`. Other changes to the services go in `compose.override.yaml`.
@@ -110,8 +118,6 @@ Node options go in `local/bitcoin.conf`, then `./workbench up`. The cache size i
 - **Least privilege.** RPC is not published outside Docker, and each service has its own login, limited to the calls it makes. Core's REST interface, read-only, is open to the stack's containers. Containers drop all Linux capabilities, and most have a read-only file system.
 - **No phoning home.** mempool's price and mining-pool updates are off, as are Grafana's analytics.
 - **Pinned versions.** Third-party images are pinned by digest. This project's images are built by CI from this repository, with provenance attestations, and a published version never changes. Dependabot proposes updates.
-
-For privacy towards other nodes, add Tor or I2P to `local/bitcoin.conf`, following Core's [Tor](https://github.com/bitcoin/bitcoin/blob/master/doc/tor.md) and [I2P](https://github.com/bitcoin/bitcoin/blob/master/doc/i2p.md) guides.
 
 Back up `.env`, `local/` and `backups/`: they hold the passwords. The chain and its indexes can be rebuilt; `data/mempool` cannot.
 
@@ -126,7 +132,7 @@ These tools read the same node. They are not modules here, because they need the
 ## Develop
 
 ```sh
-tests/smoke.sh               # regtest: every module, real transactions, a reorganization, data checked
+tests/smoke.sh               # regtest: every module, transactions, a reorganization, Tor; data checked
 cd exporter && cargo test    # the Parquet exporter
 ```
 
