@@ -173,23 +173,19 @@ onion() { ./workbench status | awk -v name="$1" '$1 == "Onion" && $2 == name ":"
 has_onion() { test -n "$(onion explorer)"; }
 wait_for 120 "onion addresses" has_onion
 explorer_onion=$(onion explorer) wallet_onion=$(onion wallet)
-over_tor() { docker run --rm --network "${COMPOSE_PROJECT_NAME}_node" curlimages/curl:8.17.0 -fsS --max-time 60 --socks5-hostname tor:9050 "$@"; }
-wait_for 300 "explorer over Tor" over_tor -o /dev/null "http://$explorer_onion/"
-wallet_over_tor() {
-    docker compose exec -T mempool-api node -e '
-        const host = process.argv[1], s = require("net").connect(9050, "tor");
-        let step = 0;
-        s.on("connect", () => s.write(Buffer.from([5, 1, 0])));
-        s.on("data", d => {
-            if (step === 0) { step = 1; const h = Buffer.from(host);
-                s.write(Buffer.concat([Buffer.from([5, 1, 0, 3, h.length]), h, Buffer.from([0xc3, 0x51])])); }
-            else if (step === 1) { if (d[1] !== 0) process.exit(1); step = 2;
-                s.write(JSON.stringify({id: 1, method: "server.version", params: ["test", "1.4"]}) + "\n"); }
-            else process.exit(String(d).includes("Fulcrum") ? 0 : 1);
-        });
-        s.setTimeout(60000, () => process.exit(1));
-        s.on("error", () => process.exit(1));' "$wallet_onion"
+curl_image=curlimages/curl:8.17.0@sha256:935d9100e9ba842cdb060de42472c7ca90cfe9a7c96e4dacb55e79e560b3ff40
+over_tor() {  # curl through the onion service's own Tor, from inside its network namespace
+    docker run --rm -i --network "container:${COMPOSE_PROJECT_NAME}-onion-1" "$curl_image" \
+        -sS --max-time 60 --socks5-hostname 127.0.0.1:9050 "$@"
 }
+explorer_over_tor() { over_tor -f -o /dev/null "http://$explorer_onion/"; }
+wallet_over_tor() {
+    # curl's telnet keeps the connection open until --max-time: its exit status doesn't count.
+    { printf '%s\n' '{"id":1,"method":"server.version","params":["test","1.4"]}' \
+        | over_tor --max-time 20 "telnet://$wallet_onion:50001" || true; } | grep -q Fulcrum
+}
+# Publishing a new onion service on the Tor network can take minutes.
+wait_for 600 "explorer over Tor" explorer_over_tor
 wait_for 300 "wallet port over Tor" wallet_over_tor
 ./workbench status | grep "Privacy: Tor"
 echo "All checks passed."

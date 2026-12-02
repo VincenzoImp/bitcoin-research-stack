@@ -61,11 +61,11 @@ With `access local`, everything listens on this machine only; use an SSH tunnel 
 
 ### Privacy
 
-With `privacy tor`, the node connects only to peers on Tor, accepts no inbound connections and makes no DNS seed lookups, so your IP address cannot be linked to the node or to the transactions you broadcast. The first sync runs over the open network, which is much faster; when `./workbench status` says it is done, run `./workbench up` to switch. `status` then shows the number of onion peers.
+With `privacy tor`, the node connects only to peers on Tor, accepts no inbound connections and makes no DNS lookups, so after the switch your IP address is not revealed to other nodes, nor linked to the transactions you broadcast. The first sync runs over the open network, which is much faster: when `./workbench status` says it is done, run `./workbench up` to switch. Don't broadcast transactions before. Once on, Tor stays on. `status` shows the number of onion peers and warns if the node reaches anything else.
 
 Your wallets already keep your addresses private without Tor: they ask your own node, not someone else's server.
 
-With `access onion`, `status` prints `.onion` addresses for the explorer, the wallet port, the notebook and Grafana. Open them in [Tor Browser](https://www.torproject.org), or set a wallet such as Sparrow to use Tor. No router port is opened. The keys of these addresses are in `./workbench backup`.
+With `access onion`, `status` prints `.onion` addresses for the explorer, the wallet port, the notebook and Grafana. Open them in [Tor Browser](https://www.torproject.org), or set a wallet such as Sparrow to use Tor. No router port is opened. Keep the addresses private: anyone who has one can reach the service, and the notebook and Grafana are then protected only by their token and password. The keys of the addresses are in `./workbench backup`.
 
 ### The blockchain in SQL
 

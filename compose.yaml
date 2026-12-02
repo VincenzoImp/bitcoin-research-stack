@@ -181,15 +181,29 @@ services:
     networks: [web]
     mem_limit: 4g
 
-  tor:
+  tor:  # privacy tor: the node's proxy, inside the node's network namespace
     <<: [*service, *read-only]
     profiles: [tor]
     build: {context: images, dockerfile: tor.Dockerfile}
     image: ghcr.io/vincenzoimp/bitcoin-workbench/tor:0.4.9.15
     labels: {conf-hash: "${TOR_CONF_HASH:-}"}
+    network_mode: service:bitcoin  # the node reaches it at 127.0.0.1:9050, with no DNS
     volumes:
-      - tor:/var/lib/tor  # onion service keys
+      - tor:/var/lib/tor  # keeps Tor's guard relays across restarts
       - ./local/torrc:/etc/tor/torrc:ro
+    mem_limit: 256m
+    depends_on:
+      bitcoin: {condition: service_started}
+
+  onion:  # access onion: onion services for the web interfaces and the wallet ports
+    <<: [*service, *read-only]
+    profiles: [onion]
+    build: {context: images, dockerfile: tor.Dockerfile}
+    image: ghcr.io/vincenzoimp/bitcoin-workbench/tor:0.4.9.15
+    labels: {conf-hash: "${ONION_CONF_HASH:-}"}
+    volumes:
+      - onion:/var/lib/tor  # the onion addresses' keys
+      - ./local/onion-torrc:/etc/tor/torrc:ro
     networks: [node, web]
     mem_limit: 256m
 
@@ -255,3 +269,4 @@ volumes:
   prometheus:
   grafana:
   tor:
+  onion:
