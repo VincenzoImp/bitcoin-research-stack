@@ -33,6 +33,7 @@ until [ "$(reachable 2>/dev/null)" = "onion" ]; do sleep 2; done
 
 echo "Upgrading to $(git -C "$root" rev-parse --short HEAD)."
 git checkout --quiet --detach "$(git -C "$root" rev-parse HEAD)"
+docker compose build --quiet  # this code's images, even if a tag was built before
 ./workbench up
 for _ in $(seq 60); do cli getblockcount >/dev/null 2>&1 && break; sleep 2; done
 test "$(cli getblockcount)" = 10
