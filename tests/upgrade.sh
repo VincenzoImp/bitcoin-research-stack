@@ -5,7 +5,7 @@
 set -euo pipefail
 
 root=$(cd "$(dirname "$0")/.." && pwd)
-release=$(git -C "$root" tag --sort=-v:refname | head -1)
+release=$(git -C "$root" tag --sort=-v:refname --no-contains HEAD | head -1)  # the previous release
 [ -n "$release" ] || { echo "No release tag: fetch the tags (git fetch --tags)."; exit 1; }
 work=$(mktemp -d "${TMPDIR:-/tmp}/workbench-upgrade.XXXXXX")
 export COMPOSE_PROJECT_NAME="workbench-upgrade-$$"
@@ -29,7 +29,7 @@ until cli getblockcount >/dev/null 2>&1; do sleep 2; done
 cli generatetoaddress 10 bcrt1qw508d6qejxtdg4y5r3zarvary0c5xw7kygt080 >/dev/null
 ./workbench up  # the release's second up switches the synced node to Tor
 reachable() { cli getnetworkinfo | python3 -c 'import json, sys; print(" ".join(sorted(n["name"] for n in json.load(sys.stdin)["networks"] if n["reachable"])))'; }
-until [ "$(reachable 2>/dev/null)" = "onion" ]; do sleep 2; done
+until reachable 2>/dev/null | grep -qE '^(i2p )?onion$'; do sleep 2; done
 
 echo "Upgrading to $(git -C "$root" rev-parse --short HEAD)."
 git checkout --quiet --detach "$(git -C "$root" rev-parse HEAD)"
