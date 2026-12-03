@@ -53,6 +53,11 @@ RPC_USERS = {
     "monitoring": "estimatesmartfee,getblockchaininfo,getblockstats,getchaintips,getchaintxstats,"
     "getmemoryinfo,getmempoolinfo,getnettotals,getnetworkhashps,getnetworkinfo,getrpcinfo,"
     "listbanned,uptime",
+    # For the tools in docs/tools.md, which run next to the stack:
+    "bitview": "getbestblockhash,getblock,getblockchaininfo,getblockcount,getblockhash,getblockheader,"
+    "getblocktemplate,getchaintips,getmempoolentry,getmempoolinfo,getprioritisedtransactions,"
+    "getrawmempool,getrawtransaction,gettxout",
+    "forkobserver": "getblock,getblockhash,getblockheader,getchaintips,getnetworkinfo,waitfornewblock",
 }
 # What each use starts, besides the node.
 USES = {

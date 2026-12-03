@@ -78,6 +78,7 @@ Tables, columns and mempool events: [docs/data.md](docs/data.md).
 - [Privacy and remote access](docs/privacy.md): Tor, onion addresses, Tailscale
 - [Running it](docs/operations.md): commands, configuration, backups, updates
 - [Data](docs/data.md): tables, queries, the exporter as a standalone tool
+- [More tools](docs/tools.md): Bitview, fork-observer and miningpool-observer on the same node
 - [Resources](docs/resources.md): measurements and what fits on which machine
 - [Contributing](CONTRIBUTING.md): tests and development
 
