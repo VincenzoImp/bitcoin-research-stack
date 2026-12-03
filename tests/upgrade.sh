@@ -13,7 +13,7 @@ cleanup() {
     status=$?
     cd "$work"
     if (( status != 0 )); then docker compose logs --tail 30 || true; fi
-    docker compose down -t 30 -v >/dev/null 2>&1 || true
+    docker compose --profile '*' down -t 30 -v >/dev/null 2>&1 || true
     git -C "$root" worktree remove --force "$work" >/dev/null 2>&1 || rm -rf "$work"
     exit "$status"
 }

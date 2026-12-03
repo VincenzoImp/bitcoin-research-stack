@@ -12,7 +12,7 @@ cleanup() {
     status=$?
     cd "$work"
     if (( status != 0 )); then docker compose logs --tail 30 || true; fi
-    docker compose down -t 30 -v >/dev/null 2>&1 || true
+    docker compose --profile '*' down -t 30 -v >/dev/null 2>&1 || true
     # The services' files belong to their own users: remove them from a container.
     docker run --rm -v "$work:/w" "$helper" rm -rf /w/storage >/dev/null 2>&1 || true
     rm -rf "$work"
